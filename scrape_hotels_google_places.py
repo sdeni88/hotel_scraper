@@ -5,12 +5,16 @@ import argparse
 import csv
 import math
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Tuple
+from urllib.parse import urlparse
 
 import requests
+from ddgs import DDGS
+from ddgs.exceptions import DDGSException
 
 
 GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
@@ -45,6 +49,47 @@ DETAILS_FIELD_MASK = ",".join([
     "userRatingCount",
 ])
 
+AGGREGATOR_DOMAINS = {
+    "booking.com",
+    "vrbo.com",
+    "zenhotels.com",
+    "vio.com",
+    "freecancellations.com",
+    "letsbookhotel.com",
+    "despegar.com"
+    "bluepillow.de",
+    "bluepillow.com",
+    "expedia.com",
+    "hotels.com",
+    "tripadvisor.com",
+    "airbnb.com",
+    "trivago.com",
+    "hrs.com",
+    "agoda.com",
+    "kayak.com",
+    "google.com",
+    "maps.google.com",
+    "facebook.com",
+    "instagram.com",
+    "holidaycheck.com",
+    "tui.com",
+    "urlaubspiraten.de",
+    "travelmyth.com",
+    "trip.com",
+    "ebookers.com",
+    "skyscanner.net",
+    "skiresort.info",
+    "skiresort.de",
+    "bergfex.at",
+    "bergfex.com",
+    "kitzbueheler-alpen.com",
+    "alpen-guide.de",
+}
+
+BLOCKED_PATH_KEYWORDS = {
+    "booking", "reservation", "reservierung", "checkrates", "deals", "offer", "offers"
+}
+
 
 @dataclass
 class Bounds:
@@ -64,6 +109,49 @@ def meters_per_degree_lat() -> float:
 
 def meters_per_degree_lon(lat_deg: float) -> float:
     return 111_320.0 * math.cos(math.radians(lat_deg))
+
+
+def normalize_domain(url: str) -> str:
+    if not url:
+        return ""
+    try:
+        domain = urlparse(url).netloc.lower().strip()
+    except Exception:
+        return ""
+    if domain.startswith("www."):
+        domain = domain[4:]
+    return domain
+
+
+def is_aggregator_website(url: str) -> bool:
+    if not url:
+        return True
+
+    parsed = urlparse(url)
+    domain = (parsed.netloc or "").lower().strip()
+
+    if domain.startswith("www."):
+        domain = domain[4:]
+
+    if not domain:
+        return True
+
+    # domain match
+    if any(domain == agg or domain.endswith("." + agg) for agg in AGGREGATOR_DOMAINS):
+        return True
+
+    # path-based signals
+    path = (parsed.path or "").lower()
+    if any(k in path for k in BLOCKED_PATH_KEYWORDS):
+        return True
+
+    return False
+
+
+def normalize_name(text: str) -> str:
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9äöüß]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def geocode_town(api_key: str, town: str) -> Bounds:
@@ -212,6 +300,76 @@ def place_details(
     return resp.json()
 
 
+def official_site_score(name: str, location: str, result: dict) -> int:
+    title = (result.get("title") or "").lower()
+    body = (result.get("body") or "").lower()
+    href = result.get("href") or ""
+    domain = normalize_domain(href)
+
+    if not href or is_aggregator_website(href):
+        return -1000
+
+    score = 0
+    norm_name = normalize_name(name)
+    norm_location = normalize_name(location)
+
+    if norm_name and norm_name in normalize_name(title):
+        score += 50
+    if norm_name and norm_name in normalize_name(body):
+        score += 20
+
+    for token in norm_name.split():
+        if token and token in domain:
+            score += 10
+
+    if norm_location and norm_location in normalize_name(title):
+        score += 15
+    if norm_location and norm_location in normalize_name(body):
+        score += 10
+
+    if any(x in domain for x in ["hotel", "apart", "haus", "pension", "gasthof", "resort", "chalet"]):
+        score += 10
+
+    if any(x in href.lower() for x in ["/book", "/booking", "/reservation"]):
+        score -= 5
+
+    return score
+
+def find_official_website_via_search(name: str, location: str, max_results: int = 8, verbose: bool = False) -> str:
+    queries = [
+        f'"{name}" "{location}"',
+        f'"{name}"',
+        f'{name} {location} hotel',
+    ]
+
+    for query in queries:
+        candidates = []
+        try:
+            with DDGS() as ddgs:
+                results = list(ddgs.text(query, max_results=max_results))
+        except DDGSException:
+            results = []
+        except Exception as e:
+            if verbose:
+                print(f"  search fallback error for {query}: {e}")
+            results = []
+
+        for result in results:
+            href = result.get("href") or ""
+            if not href or is_aggregator_website(href):
+                continue
+
+            score = official_site_score(name, location, result)
+            if score > 0:
+                candidates.append((score, href))
+
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
+
+    return ""
+
+
 def flatten_nearby(place: Dict) -> Dict[str, str]:
     location = place.get("location", {})
     display_name = place.get("displayName", {})
@@ -226,16 +384,17 @@ def flatten_nearby(place: Dict) -> Dict[str, str]:
         "types": ",".join(place.get("types", []) or []),
         "google_maps_uri": place.get("googleMapsUri", ""),
         "website_uri": "",
+        "website_source": "",
+        "website_is_aggregator": "",
         "national_phone_number": "",
         "international_phone_number": "",
         "price_level": "",
         "rating": "",
         "user_rating_count": "",
-        "email": "",
     }
 
 
-def merge_details(row: Dict[str, str], details: Dict) -> Dict[str, str]:
+def merge_details(row: Dict[str, str], details: Dict, town: str, verbose: bool = False) -> Dict[str, str]:
     merged = dict(row)
     location = details.get("location", {})
     display_name = details.get("displayName", {})
@@ -251,18 +410,42 @@ def merge_details(row: Dict[str, str], details: Dict) -> Dict[str, str]:
         merged["types"] = ",".join(detail_types)
 
     merged["google_maps_uri"] = details.get("googleMapsUri", merged["google_maps_uri"])
-    merged["website_uri"] = details.get("websiteUri", "")
     merged["national_phone_number"] = details.get("nationalPhoneNumber", "")
     merged["international_phone_number"] = details.get("internationalPhoneNumber", "")
     merged["price_level"] = details.get("priceLevel", "")
     merged["rating"] = details.get("rating", "")
     merged["user_rating_count"] = details.get("userRatingCount", "")
-    merged["email"] = ""
+
+    places_website = details.get("websiteUri", "") or ""
+    if places_website and not is_aggregator_website(places_website):
+        merged["website_uri"] = places_website
+        merged["website_source"] = "places"
+        merged["website_is_aggregator"] = "false"
+    else:
+        if places_website:
+            merged["website_is_aggregator"] = "true"
+        fallback_site = find_official_website_via_search(
+            name=merged["name"],
+            location=merged["formatted_address"] or town,
+            verbose=verbose,
+        )
+        if fallback_site:
+            merged["website_uri"] = fallback_site
+            merged["website_source"] = "search_fallback"
+            merged["website_is_aggregator"] = "false"
+            if verbose:
+                print(f"  fallback website found: {merged['name']} -> {fallback_site}")
+        else:
+            merged["website_uri"] = ""
+            merged["website_source"] = ""
+            merged["website_is_aggregator"] = "true" if places_website else ""
 
     return merged
 
 
 def write_csv(rows: Iterable[Dict[str, str]], path: str) -> None:
+    
+    from pathlib import Path
     rows = list(rows)
     fieldnames = [
         "id",
@@ -274,22 +457,27 @@ def write_csv(rows: Iterable[Dict[str, str]], path: str) -> None:
         "types",
         "google_maps_uri",
         "website_uri",
+        "website_source",
+        "website_is_aggregator",
         "national_phone_number",
         "international_phone_number",
         "price_level",
         "rating",
         "user_rating_count",
-        "email",
     ]
 
-    with open(path, "w", newline="", encoding="utf-8") as f:
+
+    path_obj = Path(path)
+    path_obj.parent.mkdir(parents=True, exist_ok=True)
+
+    with path_obj.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Scrape hotels in a town via Google Places API.")
     parser.add_argument("--town", required=True, help='Example: "Fiss, Austria"')
     parser.add_argument("--csv", required=True, help="Output CSV file path")
     parser.add_argument("--radius", type=float, default=800.0, help="Search radius in meters per grid point")
@@ -320,7 +508,6 @@ def main() -> int:
         print(f"Search types: {', '.join(SEARCH_TYPES)}")
 
     by_id: Dict[str, Dict[str, str]] = {}
-
     total_calls = len(grid) * len(SEARCH_TYPES)
     call_num = 0
 
@@ -344,16 +531,17 @@ def main() -> int:
             for place in places:
                 row = flatten_nearby(place)
                 place_id = row["id"]
-                if place_id:
-                    if place_id in by_id:
-                        existing_types = set(filter(None, by_id[place_id]["types"].split(",")))
-                        new_types = set(filter(None, row["types"].split(",")))
-                        combined_types = sorted(existing_types | new_types)
-                        by_id[place_id]["types"] = ",".join(combined_types)
-                        if not by_id[place_id]["primary_type"] and row["primary_type"]:
-                            by_id[place_id]["primary_type"] = row["primary_type"]
-                    else:
-                        by_id[place_id] = row
+                if not place_id:
+                    continue
+
+                if place_id in by_id:
+                    existing_types = set(filter(None, by_id[place_id]["types"].split(",")))
+                    new_types = set(filter(None, row["types"].split(",")))
+                    by_id[place_id]["types"] = ",".join(sorted(existing_types | new_types))
+                    if not by_id[place_id]["primary_type"] and row["primary_type"]:
+                        by_id[place_id]["primary_type"] = row["primary_type"]
+                else:
+                    by_id[place_id] = row
 
             time.sleep(args.sleep)
 
@@ -368,7 +556,7 @@ def main() -> int:
             language=args.language,
             region=args.region,
         )
-        by_id[place_id] = merge_details(by_id[place_id], details)
+        by_id[place_id] = merge_details(by_id[place_id], details, town=args.town, verbose=args.verbose)
 
         time.sleep(args.details_sleep)
 
@@ -378,7 +566,6 @@ def main() -> int:
     )
 
     write_csv(rows, args.csv)
-
     print(f"Exported {len(rows)} unique properties to {args.csv}")
     return 0
 
