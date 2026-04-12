@@ -1,4 +1,3 @@
-cat > README.md << 'EOF'
 # 🏨 Hotel Outreach Pipeline
 
 End-to-end Python toolkit to:
