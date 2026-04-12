@@ -170,9 +170,34 @@ The scraper uses a grid of overlapping circles to ensure full coverage.
 | Maximum coverage | `--radius 600 --overlap 0.50` |
 | Fast / low cost | `--radius 1200 --overlap 0.30` |
 
+## Step 2 - Normalize the list
+
+Deduplication:
+
+```bash
+python3 normalize_hotels.py \
+  --input data/fiss_hotels.csv \
+  --output data/fiss_hotels_normalized.csv \
+  --town "Fiss"
+```
+
 ---
 
-## 📧 Step 2 — Draft Emails
+## 📮 Step 3 — Enrich Emails
+
+Use the normalized hotel list and try to extract direct contact email addresses from official hotel websites.
+
+```bash
+python3 enrich_hotel_emails.py \
+  --input data/fiss_hotels_normalized.csv \
+  --output data/fiss_hotels_enriched.csv \
+  --email-column email \
+  --website-column website_uri \
+  --verbose
+```
+---
+
+## 📧 Step 4 — Draft Emails
 
 ```bash
 python3 hotel_email_pipeline.py draft-initial \
@@ -185,14 +210,14 @@ python3 hotel_email_pipeline.py draft-initial \
   --sender-name "Your Name"
 ```
 
-## 📤 Step 3 — Send Emails
+## 📤 Step 5 — Send Emails
 
 ```bash
 python3 hotel_email_pipeline.py send-drafts \
   --tracker data/fiss_hotels.csv
 ```
 
-## 📬 Step 4 — Sync Replies
+## 📬 Step 6 — Sync Replies
 
 ```bash
 python3 hotel_email_pipeline.py sync-replies \
@@ -202,7 +227,7 @@ python3 hotel_email_pipeline.py sync-replies \
   --verbose
 ```
 
-## 🔁 Step 5 — Follow-ups
+## 🔁 Step 7 — Follow-ups
 
 ```bash
 python3 hotel_email_pipeline.py draft-followups \
