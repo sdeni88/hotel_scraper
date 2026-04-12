@@ -1,0 +1,29 @@
+*.log
+
+.DS_Store
+
+.venv/
+venv/
+
+# Google / Gmail / OAuth secrets
+credentials.json
+token.json
+token_*.json
+client_secret*.json
+
+# API keys / local config
+secrets.json
+config.local.json
+
+# Local CSVs / trackers / outputs
+*.csv
+*.xlsx
+*.xls
+*.jsonl
+
+# Keep example/sample files only
+!env.example
+
+# Data directory contents except placeholder
+data/*
+!data/.gitkeep

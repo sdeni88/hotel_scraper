@@ -1,0 +1,22 @@
+Sehr geehrte Damen und Herren,
+
+ich plane einen Aufenthalt in {town} und möchte gerne anfragen, ob Sie für den folgenden Zeitraum noch Verfügbarkeiten haben:
+
+- Anreise: {checkin_de}
+- Abreise: {checkout_de}
+- Erwachsene: {guests}
+- Kinder: {children}
+
+Falls verfügbar, würden wir ein familienfreundliches Zimmer oder Apartment mit Küchenzeile und einem separaten Schlafzimmer bevorzugen.
+
+Könnten Sie mir bitte mitteilen:
+- ob für diesen Zeitraum noch Verfügbarkeit besteht
+- welche Zimmer- oder Apartmentoptionen Sie empfehlen würden
+- den Gesamtpreis für den Aufenthalt
+- ob Frühstück inkludiert ist
+- Ihre Stornierungsbedingungen
+
+Vielen Dank im Voraus. Ich freue mich auf Ihre Rückmeldung.
+
+Mit freundlichen Grüßen
+{sender_name}

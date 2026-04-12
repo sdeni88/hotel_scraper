@@ -1,0 +1,14 @@
+# Gmail API
+google-auth>=2.30.0
+google-auth-oauthlib>=1.2.0
+google-api-python-client>=2.120.0
+
+# Gemini (Google GenAI SDK)
+google-genai>=0.3.0
+
+# HTTP requests (used in scraper / general)
+requests>=2.31.0
+
+# HTML parsing (email scraping / website parsing)
+beautifulsoup4>=4.12.0
+lxml>=5.0.0
