@@ -95,12 +95,15 @@ hotel-scraper/
 ```bash
 git clone https://github.com/YOUR_USERNAME/hotel-scraper.git
 cd hotel-scraper
-2. Create virtual environment
+
+### 2. Create virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
-3. Install dependencies
+
+### 3. Install dependencies
 pip install -r requirements.txt
-🔑 Environment Variables
+
+### 🔑 Environment Variables
 
 Create a .env file (not committed):
 
@@ -120,7 +123,9 @@ token.json (auto-generated on first run)
 
 These files are never committed.
 
-🏨 Step 1 — Discover Hotels
+---
+
+## 🏨 Step 1 — Discover Hotels
 python3 scrape_hotels_google_places.py \
   --town "Fiss, Austria" \
   --csv data/fiss_hotels.csv \
@@ -129,7 +134,8 @@ python3 scrape_hotels_google_places.py \
   --region AT \
   --language de \
   --verbose
-📐 Radius and Overlap
+
+### 📐 Radius and Overlap
 
 The scraper uses a grid of overlapping circles to ensure full coverage.
 
@@ -156,7 +162,8 @@ Scenario	Settings
 Balanced	--radius 800 --overlap 0.45
 Maximum coverage	--radius 600 --overlap 0.50
 Fast / low cost	--radius 1200 --overlap 0.30
-📧 Step 2 — Draft Emails
+
+## 📧 Step 2 — Draft Emails
 python3 hotel_email_pipeline.py draft-initial \
   --tracker data/fiss_hotels.csv \
   --town "Fiss" \
@@ -165,29 +172,35 @@ python3 hotel_email_pipeline.py draft-initial \
   --guests "2" \
   --children "1 (5 Jahre)" \
   --sender-name "Your Name"
-📤 Step 3 — Send Emails
+
+## 📤 Step 3 — Send Emails
 python3 hotel_email_pipeline.py send-drafts \
   --tracker data/fiss_hotels.csv
-📬 Step 4 — Sync Replies
+
+##📬 Step 4 — Sync Replies
 python3 hotel_email_pipeline.py sync-replies \
   --tracker data/fiss_hotels.csv \
   --model "gemini-3.1-flash-lite-preview" \
   --rpm 10 \
   --verbose
-🔁 Step 5 — Follow-ups
+
+##🔁 Step 5 — Follow-ups
 python3 hotel_email_pipeline.py draft-followups \
   --tracker data/fiss_hotels.csv
 python3 hotel_email_pipeline.py send-followups \
   --tracker data/fiss_hotels.csv
-📊 Dashboard
+
+##📊 Dashboard
 python3 hotel_email_pipeline.py dashboard \
   --tracker data/fiss_hotels.csv
-🧠 Reprocess Replies (Full Body)
+
+##🧠 Reprocess Replies (Full Body)
 python3 backfill_full_reply_bodies_gemini.py \
   --tracker data/fiss_hotels.csv \
   --model "gemini-3.1-flash-lite-preview" \
   --rpm 10
-⚠️ Important Notes
+
+##⚠️ Important Notes
 Aggregator Filtering
 
 The scraper removes:
@@ -212,7 +225,8 @@ Rate Limits
 If you hit limits:
 
 --rpm 8
-🔒 Security
+
+##🔒 Security
 
 This repo never includes:
 
@@ -231,10 +245,11 @@ multi-location batching
 automatic booking comparison
 email response ranking
 multilingual templates
-📄 License
+
+##📄 License
 
 MIT
 
-👤 Author
+##👤 Author
 
 Denis Savvin
