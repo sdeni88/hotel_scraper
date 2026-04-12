@@ -189,7 +189,11 @@ def find_email_for_website(
             return None
 
         emails.update(extract_emails_from_text(html))
-        soup = BeautifulSoup(html, "lxml")
+        
+        try:
+            soup = BeautifulSoup(html, "lxml")
+        except Exception:
+            soup = BeautifulSoup(html, "html.parser")
 
         for a in soup.find_all("a", href=True):
             href = a["href"].strip()
