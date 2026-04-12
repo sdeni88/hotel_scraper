@@ -1370,51 +1370,69 @@ def dashboard(args_ns) -> int:
 
     return 0
 
+import argparse
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Hotel outreach pipeline with Gmail.")
+def build_parser():
+    parser = argparse.ArgumentParser(description="Hotel outreach pipeline")
     sub = parser.add_subparsers(dest="command", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--tracker", required=True)
     common.add_argument("--credentials", default="credentials.json")
     common.add_argument("--token", default="token.json")
-    common.add_argument("--email-column", default="email")
-    common.add_argument("--town", required=True)
-    common.add_argument("--checkin", required=True)
-    common.add_argument("--checkout", required=True)
-    common.add_argument("--guests", required=True)
-    common.add_argument("--children", required=True)
-    common.add_argument("--sender-name", required=True)
-    common.add_argument("--from-email", default=None)
-    common.add_argument("--model", default="gemini-3.1-flash-lite-preview")
-    common.add_argument("--rpm", type=int, default=10)
-    common.add_argument("--limit", type=int, default=None)
-    common.add_argument("--dry-run", action="store_true")
     common.add_argument("--verbose", action="store_true")
+    common.add_argument("--limit", type=int, default=None)
 
-    p1 = sub.add_parser("draft-initial", parents=[common])
-    p1.add_argument("--template-file", default=None)
-    p1.add_argument("--only-missing", action="store_true")
+    # draft-initial
+    p = sub.add_parser("draft-initial", parents=[common])
+    p.add_argument("--town", required=True)
+    p.add_argument("--checkin", required=True)
+    p.add_argument("--checkout", required=True)
+    p.add_argument("--guests", required=True)
+    p.add_argument("--children", required=True)
+    p.add_argument("--sender-name", required=True)
+    p.add_argument("--from-email", default=None)
+    p.add_argument("--template-file", default=None)
+    p.add_argument("--only-missing", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
 
-    sub.add_parser("send-drafts", parents=[common])
+    # send-drafts
+    p = sub.add_parser("send-drafts", parents=[common])
+    p.add_argument("--dry-run", action="store_true")
+
+    # recover-sent
     sub.add_parser("recover-sent", parents=[common])
-    sub.add_parser("sync-replies", parents=[common])
 
-    p4 = sub.add_parser("draft-followups", parents=[common])
-    p4.add_argument("--template-file", default=None)
-    p4.add_argument("--followup-after-days", type=int, default=4)
+    # sync-replies
+    p = sub.add_parser("sync-replies", parents=[common])
+    p.add_argument("--model", default="gemini-3.1-flash-lite-preview")
+    p.add_argument("--rpm", type=int, default=10)
 
-    sub.add_parser("send-followups", parents=[common])
+    # draft-followups
+    p = sub.add_parser("draft-followups", parents=[common])
+    p.add_argument("--town", required=True)
+    p.add_argument("--checkin", required=True)
+    p.add_argument("--checkout", required=True)
+    p.add_argument("--guests", required=True)
+    p.add_argument("--children", required=True)
+    p.add_argument("--sender-name", required=True)
+    p.add_argument("--from-email", default=None)
+    p.add_argument("--template-file", default=None)
+    p.add_argument("--followup-after-days", type=int, default=4)
+    p.add_argument("--dry-run", action="store_true")
 
-    p6 = sub.add_parser("dashboard", parents=[common])
-    p6.add_argument("--show-due", action="store_true")
-    p6.add_argument("--show-quotes", action="store_true")
-    p6.add_argument("--show-replies", action="store_true")
-    p6.add_argument("--max-rows", type=int, default=10)
+    # send-followups
+    p = sub.add_parser("send-followups", parents=[common])
+    p.add_argument("--dry-run", action="store_true")
+
+    # dashboard
+    p = sub.add_parser("dashboard", parents=[common])
+    p.add_argument("--show-due", action="store_true")
+    p.add_argument("--show-quotes", action="store_true")
+    p.add_argument("--show-replies", action="store_true")
+    p.add_argument("--max-rows", type=int, default=10)
 
     return parser
-
 
 def main() -> int:
     parser = build_parser()
@@ -1422,17 +1440,14 @@ def main() -> int:
 
     if args.command == "draft-initial":
         return draft_initial(args)
-    if args.command == "send-drafts":
+
+    elif args.command == "send-drafts":
         return send_initial_drafts(args)
-    if args.command == "recover-sent":
-        return recover_sent_status(args)
-    if args.command == "sync-replies":
+
+    elif args.command == "sync-replies":
         return sync_replies(args)
-    if args.command == "draft-followups":
-        return draft_followups(args)
-    if args.command == "send-followups":
-        return send_followup_drafts(args)
-    if args.command == "dashboard":
+
+    elif args.command == "dashboard":
         return dashboard(args)
 
     parser.error("Unknown command")

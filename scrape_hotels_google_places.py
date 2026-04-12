@@ -11,6 +11,8 @@ import time
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Tuple
 from urllib.parse import urlparse
+import random
+from requests.exceptions import ReadTimeout, ConnectionError, RequestException
 
 import requests
 from ddgs import DDGS
@@ -102,6 +104,40 @@ class Bounds:
     def center(self) -> Tuple[float, float]:
         return ((self.south + self.north) / 2.0, (self.west + self.east) / 2.0)
 
+def address_matches_town(address: str, town: str) -> bool:
+    if not address or not town:
+        return False
+
+    # Extract just the town name (e.g. "Ladis" from "Ladis, Austria")
+    town_name = town.split(",")[0].strip().lower()
+
+    address_norm = address.lower()
+
+    return town_name in address_norm
+
+def call_with_retries(fn, *, max_retries: int = 5, base_delay: float = 1.5, verbose: bool = False, label: str = ""):
+    last_error = None
+
+    for attempt in range(max_retries):
+        try:
+            return fn()
+        except (ReadTimeout, ConnectionError) as e:
+            last_error = e
+        except RequestException as e:
+            last_error = e
+            # Retry only on likely transient HTTP errors
+            msg = str(e).lower()
+            if not any(x in msg for x in ["429", "500", "502", "503", "504"]):
+                raise
+
+        if attempt < max_retries - 1:
+            delay = base_delay * (2 ** attempt) + random.uniform(0, 0.75)
+            if verbose:
+                prefix = f"{label} " if label else ""
+                print(f"{prefix}retry {attempt + 1}/{max_retries} after error: {last_error} (sleep {delay:.1f}s)")
+            time.sleep(delay)
+
+    raise last_error
 
 def meters_per_degree_lat() -> float:
     return 111_320.0
@@ -262,7 +298,11 @@ def nearby_search(
     if region:
         payload["regionCode"] = region.upper()
 
-    resp = requests.post(NEARBY_URL, headers=headers, json=payload, timeout=30)
+    resp = call_with_retries(
+    lambda: requests.post(NEARBY_URL, headers=headers, json=payload, timeout=30),
+    max_retries=5,
+    base_delay=2.0,
+    )
     if resp.status_code >= 400:
         raise RuntimeError(
             f"Nearby Search failed for type={included_type} at ({lat}, {lon}) "
@@ -291,7 +331,11 @@ def place_details(
         params["regionCode"] = region.upper()
 
     url = PLACE_DETAILS_URL.format(place_id=place_id)
-    resp = requests.get(url, headers=headers, params=params, timeout=30)
+    resp = call_with_retries(
+    lambda: requests.get(url, headers=headers, params=params, timeout=30),
+    max_retries=5,
+    base_delay=2.0, 
+    )
     if resp.status_code >= 400:
         raise RuntimeError(
             f"Place Details failed for {place_id} with status {resp.status_code}: {resp.text}"
@@ -551,12 +595,27 @@ def main() -> int:
             print(f"[details {i}/{len(place_ids)}] {place_id}")
 
         details = place_details(
-            api_key=api_key,
-            place_id=place_id,
-            language=args.language,
-            region=args.region,
+           api_key=api_key,
+           place_id=place_id,
+           language=args.language,
+           region=args.region,
         )
-        by_id[place_id] = merge_details(by_id[place_id], details, town=args.town, verbose=args.verbose)
+
+        merged = merge_details(
+        by_id[place_id],
+        details,
+        town=args.town,
+        verbose=args.verbose,
+        )
+
+        address = merged.get("formatted_address", "")
+
+        if address_matches_town(address, args.town):
+            by_id[place_id] = merged
+        else:
+            if args.verbose:
+                print(f"  filtered out (outside town): {merged.get('name', '')} -> {address}")
+            by_id.pop(place_id, None)
 
         time.sleep(args.details_sleep)
 
