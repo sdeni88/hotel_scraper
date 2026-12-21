@@ -1,0 +1,11 @@
+{
+  "town": "Fiss",
+  "destinations": ["Fiss, Austria"],
+  "checkin": "2031-02-01",
+  "checkout": "2031-02-08",
+  "guests": "2",
+  "children": "1 (6 Jahre)",
+  "sender_name": "Example Guest",
+  "language": "de",
+  "preferences": "Wir bevorzugen eine Ferienwohnung mit Küchenzeile und separatem Schlafzimmer."
+}

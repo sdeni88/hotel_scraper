@@ -2,16 +2,16 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import re
 import time
 from html import unescape
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
-import requests
 from bs4 import BeautifulSoup
+
+from hotel_store import read_csv, valid_email, write_csv
+from hotel_web import download
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -19,30 +19,44 @@ USER_AGENT = (
     "Chrome/123.0 Safari/537.36"
 )
 
-EMAIL_RE = re.compile(
-    r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[A-Za-z]{2,}\b"
-)
+EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[A-Za-z]{2,}\b")
 
 BAD_EMAIL_PREFIXES = {
-    "example", "test", "sample", "demo", "noreply", "no-reply",
-    "donotreply", "do-not-reply", "webmaster"
+    "example",
+    "test",
+    "sample",
+    "demo",
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "webmaster",
 }
 
-BAD_EMAIL_DOMAINS = {
-    "example.com", "example.org", "example.net",
-    "email.com", "domain.com"
-}
+BAD_EMAIL_DOMAINS = {"example.com", "example.org", "example.net", "email.com", "domain.com"}
 
 CONTACT_KEYWORDS = [
-    "contact", "kontakt", "impressum", "about", "ueber-uns", "uber-uns",
-    "about-us", "contacts", "reach-us", "team", "booking", "reservation",
-    "reservierung", "anfrage", "request"
+    "contact",
+    "kontakt",
+    "impressum",
+    "about",
+    "ueber-uns",
+    "uber-uns",
+    "about-us",
+    "contacts",
+    "reach-us",
+    "team",
+    "booking",
+    "reservation",
+    "reservierung",
+    "anfrage",
+    "request",
 ]
 
 
 def looks_like_real_email(email: str) -> bool:
     email = email.strip().lower()
-    if not email or "@" not in email:
+    if not valid_email(email):
         return False
 
     local, _, domain = email.partition("@")
@@ -61,7 +75,7 @@ def looks_like_real_email(email: str) -> bool:
     return True
 
 
-def score_email(email: str, site_domain: str) -> Tuple[int, int]:
+def score_email(email: str, site_domain: str) -> tuple[int, int]:
     email = email.lower().strip()
     local, _, domain = email.partition("@")
     score = 0
@@ -71,10 +85,15 @@ def score_email(email: str, site_domain: str) -> Tuple[int, int]:
 
     if normalized_email_domain == normalized_site:
         score += 100
-    elif normalized_email_domain.endswith("." + normalized_site) or normalized_site.endswith("." + normalized_email_domain):
+    elif normalized_email_domain.endswith("." + normalized_site) or normalized_site.endswith(
+        "." + normalized_email_domain
+    ):
         score += 60
 
-    if any(word in local for word in ["info", "reserv", "booking", "book", "kontakt", "contact", "office", "hotel"]):
+    if any(
+        word in local
+        for word in ["info", "reserv", "booking", "book", "kontakt", "contact", "office", "hotel"]
+    ):
         score += 20
 
     if any(word in local for word in ["sales", "marketing", "career", "jobs", "hr", "webmaster"]):
@@ -83,7 +102,7 @@ def score_email(email: str, site_domain: str) -> Tuple[int, int]:
     return (score, -len(email))
 
 
-def extract_emails_from_text(text: str) -> Set[str]:
+def extract_emails_from_text(text: str) -> set[str]:
     if not text:
         return set()
 
@@ -98,28 +117,13 @@ def extract_emails_from_text(text: str) -> Set[str]:
         (r"\s+dot\s+", "."),
     ]
     for pattern, repl in replacements:
-        text = re.sub(pattern, repl, text, flags=re.I)
+        text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
 
     return {e for e in EMAIL_RE.findall(text) if looks_like_real_email(e)}
 
 
-def fetch_html(session: requests.Session, url: str, timeout: int = 15) -> Optional[str]:
-    try:
-        resp = session.get(url, timeout=timeout, allow_redirects=True)
-        if resp.status_code >= 400:
-            return None
-
-        content_type = resp.headers.get("Content-Type", "").lower()
-        if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
-            return None
-
-        return resp.text
-    except requests.RequestException:
-        return None
-
-
-def candidate_contact_links(base_url: str, soup: BeautifulSoup) -> List[str]:
-    urls: List[str] = []
+def candidate_contact_links(base_url: str, soup: BeautifulSoup) -> list[str]:
+    urls: list[str] = []
     base_host = urlparse(base_url).netloc.replace("www.", "")
 
     for a in soup.find_all("a", href=True):
@@ -145,8 +149,14 @@ def candidate_contact_links(base_url: str, soup: BeautifulSoup) -> List[str]:
             urls.append(absolute)
 
     for path in [
-        "/contact", "/kontakt", "/impressum", "/about", "/about-us",
-        "/contact.html", "/kontakt.html", "/impressum.html"
+        "/contact",
+        "/kontakt",
+        "/impressum",
+        "/about",
+        "/about-us",
+        "/contact.html",
+        "/kontakt.html",
+        "/impressum.html",
     ]:
         urls.append(urljoin(base_url, path))
 
@@ -160,150 +170,140 @@ def candidate_contact_links(base_url: str, soup: BeautifulSoup) -> List[str]:
     return deduped[:8]
 
 
-def find_email_for_website(
-    website_url: str,
-    max_pages: int = 6,
-    per_page_sleep: float = 0.3,
-) -> str:
-    if not website_url:
-        return ""
-
-    parsed = urlparse(website_url)
-    if parsed.scheme not in {"http", "https"}:
-        return ""
-
-    site_domain = parsed.netloc.replace("www.", "").lower()
-    session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
-
-    visited: Set[str] = set()
-    emails: Set[str] = set()
-
-    def scan_url(url: str) -> Optional[BeautifulSoup]:
-        if url in visited or len(visited) >= max_pages:
-            return None
-
+def contact_for(row, max_pages=6, pause=0.3):
+    website = row.get("website_uri", "").strip()
+    if not website:
+        return {"email_status": "no_website"}
+    domain = (urlparse(website).hostname or "").removeprefix("www.")
+    pages, found, visited = [website], {}, set()
+    form = ""
+    failed = False
+    while pages and len(visited) < max_pages:
+        url = pages.pop(0)
+        if url in visited:
+            continue
         visited.add(url)
-        html = fetch_html(session, url)
-        if not html:
-            return None
-
-        emails.update(extract_emails_from_text(html))
-        
+        if len(visited) > 1:
+            time.sleep(pause)
         try:
-            soup = BeautifulSoup(html, "lxml")
-        except Exception:
-            soup = BeautifulSoup(html, "html.parser")
+            html, _, final = download(url)
+        except (OSError, ValueError):
+            failed = True
+            continue
+        if (urlparse(final).hostname or "").removeprefix("www.") != domain:
+            failed = True
+            continue
+        soup = BeautifulSoup(html, "lxml")
+        if url == website:
+            pages.extend(candidate_contact_links(final, soup))
+        if soup.select_one("form textarea, form input[type=email]") and not form:
+            form = final
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        emails = extract_emails_from_text(soup.get_text(" ", strip=True))
+        for anchor in soup.select("a[href]"):
+            href = anchor.get("href", "")
+            if href.casefold().startswith("mailto:"):
+                address = href[7:].split("?", 1)[0].strip()
+                if looks_like_real_email(address):
+                    emails.add(address)
+        for email in sorted(emails):
+            found.setdefault(email.lower(), final)
+    result = {"contact_form": form, "email_status": "fetch_error" if failed else "not_found"}
+    if not found:
+        return result
+    ranked = sorted(sorted(found), key=lambda e: score_email(e, domain), reverse=True)
+    email = ranked[0]
+    local, host = email.split("@")
+    direct = local in {
+        "info",
+        "office",
+        "reception",
+        "rezeption",
+        "booking",
+        "bookings",
+        "contact",
+        "kontakt",
+        "reservation",
+        "reservations",
+        "reservierung",
+        "reservierungen",
+        "hotel",
+        "anfrage",
+    }
+    trusted = row.get("website_source") == "places"
+    high = host == domain and direct and trusted
+    confidence = "high" if high else "medium" if host == domain or direct else "low"
+    reason = "direct hotel mailbox" if high else "check site ownership and mailbox purpose"
+    result.update(
+        email_confidence=confidence,
+        email_source=found[email],
+        email_reason=reason,
+        email_status="found" if high else "review",
+    )
+    if confidence == "low":
+        result["email_candidate"] = email
+    else:
+        result["email"] = email
+    return result
 
-        for a in soup.find_all("a", href=True):
-            href = a["href"].strip()
-            if href.lower().startswith("mailto:"):
-                email = href.split(":", 1)[1].split("?", 1)[0].strip()
-                if looks_like_real_email(email):
-                    emails.add(email)
 
-        time.sleep(per_page_sleep)
-        return soup
-
-    soup = scan_url(website_url)
-    if soup:
-        for link in candidate_contact_links(website_url, soup):
-            if len(visited) >= max_pages:
-                break
-            scan_url(link)
-
-    valid = [e for e in emails if looks_like_real_email(e)]
-    if not valid:
-        return ""
-
-    valid.sort(key=lambda e: score_email(e, site_domain), reverse=True)
-    return valid[0]
+def find_email_for_website(website_url, max_pages=6, per_page_sleep=0.3):
+    result = contact_for({"website_uri": website_url}, max_pages, per_page_sleep)
+    return result.get("email", "")
 
 
-def read_csv(path: Path) -> Tuple[List[Dict[str, str]], List[str]]:
-    with path.open("r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
-        fieldnames = reader.fieldnames or []
-    return rows, fieldnames
-
-
-def write_csv(path: Path, rows: List[Dict[str, str]], fieldnames: List[str]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Enrich hotel CSV with email addresses scraped from each website.")
-    parser.add_argument("--input", required=True, help="Input CSV path")
-    parser.add_argument("--output", required=True, help="Output CSV path")
-    parser.add_argument("--website-column", default="website_uri", help="Column containing the website URL")
-    parser.add_argument("--email-column", default="email", help="Column to write the discovered email into")
-    parser.add_argument("--max-pages", type=int, default=6, help="Max pages to scan per site")
-    parser.add_argument("--sleep", type=float, default=0.6, help="Sleep between websites")
-    parser.add_argument("--page-sleep", type=float, default=0.3, help="Sleep between pages on the same site")
-    parser.add_argument("--only-missing", action="store_true", help="Only scrape rows where the email column is blank")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Find and assess published contact details.")
+    parser.add_argument("--input", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--website-column", default="website_uri")
+    parser.add_argument("--email-column", default="email")
+    parser.add_argument("--max-pages", type=int, default=6)
+    parser.add_argument("--sleep", type=float, default=0.6)
+    parser.add_argument("--page-sleep", type=float, default=0.3)
+    parser.add_argument("--only-missing", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--verbose", action="store_true")
-    args = parser.parse_args()
-
-    input_path = Path(args.input)
-    output_path = Path(args.output)
-
-    rows, fieldnames = read_csv(input_path)
-    if not rows:
-        print("Input CSV is empty.")
-        return 1
-
-    if args.website_column not in fieldnames:
-        print(f"Column '{args.website_column}' not found in input CSV.")
-        return 1
-
-    extra_columns = [args.email_column, "email_status"]
-    for col in extra_columns:
-        if col not in fieldnames:
-            fieldnames.append(col)
-
-    total = len(rows)
-    found = 0
-
-    for i, row in enumerate(rows, start=1):
-        existing_email = (row.get(args.email_column) or "").strip()
-        website = (row.get(args.website_column) or "").strip()
-
-        if args.only_missing and existing_email:
-            row["email_status"] = "skipped_existing"
+    args = parser.parse_args(argv)
+    if args.max_pages < 1:
+        parser.error("Use a positive page limit")
+    if args.output.exists() and not args.resume:
+        parser.error("Choose a new output file or use --resume")
+    rows = read_csv(args.output if args.resume else args.input)
+    if (
+        not rows
+        or args.website_column not in rows[0]
+        or {"sent_status", "draft_status"} & rows[0].keys()
+    ):
+        parser.error("Use a nonempty property list with a website column, never a tracker")
+    for i, row in enumerate(rows):
+        email = row.setdefault(args.email_column, "").strip()
+        if email and (args.only_missing or row.get("email_confidence") == "verified"):
             continue
-
+        if args.resume and row.get("email_status") not in {"", None, "fetch_error"}:
+            continue
         if args.verbose:
-            name = row.get("name") or row.get("displayName") or f"row {i}"
-            print(f"[{i}/{total}] {name} -> {website or 'no website'}")
-
-        if not website:
-            row[args.email_column] = existing_email
-            row["email_status"] = "no_website"
-            continue
-
-        email = find_email_for_website(
-            website_url=website,
-            max_pages=args.max_pages,
-            per_page_sleep=args.page_sleep,
+            print(f"[{i + 1}/{len(rows)}] {row.get('canonical_name') or row.get('name')}")
+        result = contact_for(
+            dict(row, website_uri=row[args.website_column]), args.max_pages, args.page_sleep
         )
-
-        if email:
-            row[args.email_column] = email
-            row["email_status"] = "found"
-            found += 1
-        else:
-            row[args.email_column] = existing_email
-            row["email_status"] = "not_found"
-
+        row[args.email_column] = result.pop("email", email)
+        for field in (
+            "email_candidate",
+            "email_source",
+            "email_confidence",
+            "email_reason",
+            "contact_form",
+        ):
+            row[field] = result.get(field, "")
+        row.update(result)
+        write_csv(args.output, rows)
         time.sleep(args.sleep)
-
-    write_csv(output_path, rows, fieldnames)
-    print(f"Wrote {len(rows)} rows to {output_path}")
-    print(f"Found emails for {found} rows")
+    write_csv(args.output, rows)
+    print(
+        f"Wrote {len(rows)} rows, {sum(r.get('email_confidence') == 'high' for r in rows)} high-confidence"
+    )
     return 0
 
 
