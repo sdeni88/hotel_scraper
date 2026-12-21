@@ -548,6 +548,27 @@ def due(row, days):
     return None
 
 
+def retire_clarification(row, latest_reply_id):
+    """Keep earlier drafts for audit, without blocking a different parent reply."""
+    parent = row.get("clarification_parent_id")
+    status = row.get("clarification_status")
+    if not parent or not latest_reply_id or parent == latest_reply_id:
+        return
+    # Uncertain Gmail writes must still go through recovery first.
+    if status not in {"draft_created", "cancelled", "sent"}:
+        return
+    history = json.loads(row.get("previous_clarifications_json") or "[]")
+    previous = {
+        key.removeprefix("clarification_"): row.pop(key)
+        for key in list(row)
+        if key.startswith("clarification_")
+    }
+    if status == "draft_created":
+        previous["status"] = "cancelled"
+    history.append(previous)
+    row["previous_clarifications_json"] = json.dumps(history)
+
+
 def ready(row, kind, days):
     if not eligible(row):
         return False
@@ -847,10 +868,9 @@ def sync(service, tracker, row, args, client, limiter):
             reply_count=str(len(seen)),
         )
         if received_ms(meta) >= int(row.get("latest_received_ms") or 0):
-            if row.get("last_reply_id") != mid:
-                for kind in ("follow_up", "clarification"):
-                    if row.get(status_key(kind)) == "draft_created":
-                        row[status_key(kind)] = "cancelled"
+            retire_clarification(row, mid)
+            if row.get("last_reply_id") != mid and row.get("follow_up_status") == "draft_created":
+                row["follow_up_status"] = "cancelled"
             top = options[0] if options else {}
             row.update(
                 last_reply_id=mid,
@@ -984,6 +1004,9 @@ def execute(tracker, args):
     for row in rows:
         kind = DRAFTS.get(command) or SENDS.get(command)
         if command in DRAFTS:
+            if kind == "clarification":
+                # Also handle prior versions' cancelled drafts and later recoveries.
+                retire_clarification(row, row.get("last_reply_id"))
             if not ready(row, kind, args.followup_after_days):
                 continue
             if kind == "initial":

@@ -284,3 +284,37 @@ def test_two_identical_contacts_in_custom_column(tmp_path, config, hotel, gmail)
     assert cli.main([*opts, "--only-missing"]) == 0
     assert api.create.call_count == 1
     assert store.read_csv(tracker)[0]["email"] == item["email"]
+
+
+def test_replace_pending_clarification_for_latest_reply(csv_args, gmail, monkeypatch, option):
+    path, opts = csv_args
+    api = draft_result(gmail)
+    model(monkeypatch, option)
+    first = message("offer1", ["INBOX"], option["evidence"])
+    setup_thread(gmail, first)
+    assert cli.main(["sync-replies", *opts]) == 0
+    assert cli.main(["draft-clarifications", *opts]) == 0
+    assert store.read_csv(path)[0]["clarification_draft_id"] == "d1"
+
+    second = message("offer2", ["INBOX"], option["evidence"])
+    second["internalDate"] = str(STAMP + 120000)
+    setup_thread(gmail, first, message("d1", ["DRAFT"]), second)
+    assert cli.main(["sync-replies", *opts]) == 0
+    assert cli.main(["send-clarifications", *opts]) == 0
+    assert not api.send.called
+
+    api.create.return_value.execute.return_value = {"id": "d2", "message": {"threadId": "thread1"}}
+    assert cli.main(["draft-clarifications", *opts]) == 0
+    assert api.create.call_count == 2
+    latest = store.read_csv(path)[0]
+    assert latest["clarification_parent_id"] == "offer2"
+    assert latest["clarification_draft_id"] == "d2"
+    assert json.loads(latest["previous_clarifications_json"])[0]["draft_id"] == "d1"
+    assert cli.main(["sync-replies", *opts, "--message-id", "offer2"]) == 0
+    assert cli.main(["draft-clarifications", *opts]) == 0
+    assert api.create.call_count == 2
+    api.get.return_value.execute.return_value = {
+        "message": message("d2", ["DRAFT"], To="info@snow.test")
+    }
+    assert cli.main(["send-clarifications", *opts]) == 0
+    api.send.assert_called_once_with(userId="me", body={"id": "d2"})
