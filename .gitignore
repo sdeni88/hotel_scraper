@@ -27,3 +27,19 @@ config.local.json
 # Data directory contents except placeholder
 data/*
 !data/.gitkeep
+
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.db*
+*.sqlite*
+*.lock
+*.checkpoint.json
+.streamlit/secrets.toml
+
+/plan.json
+/trip.json

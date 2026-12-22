@@ -3,27 +3,41 @@ from __future__ import annotations
 
 import argparse
 import base64
-import csv
+import email.utils
 import json
 import os
 import random
 import re
-import email.utils
+import sqlite3
+import sys
 import time
+import uuid
 from collections import deque
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
-from email.utils import format_datetime
+from email.utils import format_datetime, getaddresses
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
+from dotenv import load_dotenv
+from filelock import Timeout
+from google import genai
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
 from google_auth_oauthlib.flow import InstalledAppFlow
-from google import genai
+from googleapiclient.discovery import build
 
+import hotel_offers as offers
+from hotel_store import (
+    SETTINGS,
+    atomic_file,
+    eligible,
+    open_tracker,
+    read_csv,
+    register,
+    settings,
+    valid_email,
+    write_csv,
+)
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
@@ -56,7 +70,7 @@ ich plane einen Aufenthalt in {town} und möchte gerne anfragen, ob Sie für den
 - Erwachsene: {guests}
 - Kinder: {children}
 
-Falls verfügbar, würden wir ein familienfreundliches Zimmer oder Apartment mit Küchenzeile und einem separaten Schlafzimmer bevorzugen.
+{preferences}
 
 Könnten Sie mir bitte mitteilen:
 - ob für diesen Zeitraum noch Verfügbarkeit besteht
@@ -75,7 +89,7 @@ DEFAULT_FOLLOWUP_TEMPLATE = """Sehr geehrte Damen und Herren,
 
 ich wollte mich kurz nach meiner vorherigen Anfrage erkundigen, ob für den Zeitraum vom {checkin_de} bis {checkout_de} noch eine Verfügbarkeit besteht.
 
-Wir suchen für 2 Erwachsene und 1 Kind ({child_age}) nach Möglichkeit ein familienfreundliches Zimmer oder Apartment mit Küchenzeile und separatem Schlafzimmer.
+Erwachsene: {guests}. Kinder: {children}. {preferences}
 
 Falls Sie in diesem Zeitraum noch etwas Passendes frei haben, würde ich mich über eine kurze Rückmeldung mit Preis und verfügbaren Optionen sehr freuen.
 
@@ -84,111 +98,6 @@ Vielen Dank im Voraus.
 Mit freundlichen Grüßen
 {sender_name}
 """
-
-TRACKING_COLUMNS = [
-    "draft_status",
-    "draft_id",
-    "gmail_thread_id",
-    "gmail_message_id",
-    "outreach_status",
-    "sent_status",
-    "sent_at",
-    "response_status",
-    "response_received_at",
-    "response_summary",
-    "reply_count",
-    "last_reply_from",
-    "last_reply_subject",
-    "last_reply_snippet",
-    "reply_positive_signal",
-    "quote_status",
-    "quote_amount",
-    "quote_currency",
-    "quote_notes",
-    "breakfast_included",
-    "cancellation_policy",
-    "room_type",
-    "kitchenette",
-    "separate_bedroom",
-    "follow_up_status",
-    "follow_up_due_date",
-    "follow_up_draft_id",
-    "follow_up_draft_created_at",
-    "follow_up_sent_at",
-    "dedupe_status",
-    "dedupe_master_email",
-    "subject_line",
-    "last_reply_from_email",
-    "matched_via",
-]
-
-GEMINI_REPLY_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {
-        "response_status": {
-            "type": "string",
-            "enum": ["reply_received"],
-        },
-        "quote_status": {
-            "type": "string",
-            "enum": [
-                "quote_received",
-                "offer_received",
-                "declined",
-                "waitlist",
-                "needs_clarification",
-                "reply_received",
-            ],
-        },
-        "price_amount": {"type": "string"},
-        "currency": {"type": "string"},
-        "breakfast_included": {
-            "type": "string",
-            "enum": ["yes", "no", "unknown"],
-        },
-        "cancellation_policy": {"type": "string"},
-        "room_type": {"type": "string"},
-        "kitchenette": {
-            "type": "string",
-            "enum": ["yes", "no", "unknown"],
-        },
-        "separate_bedroom": {
-            "type": "string",
-            "enum": ["yes", "no", "unknown"],
-        },
-        "needs_follow_up": {"type": "boolean"},
-        "summary": {"type": "string"},
-    },
-    "required": [
-        "response_status",
-        "quote_status",
-        "price_amount",
-        "currency",
-        "breakfast_included",
-        "cancellation_policy",
-        "room_type",
-        "kitchenette",
-        "separate_bedroom",
-        "needs_follow_up",
-        "summary",
-    ],
-}
-
-
-@dataclass
-class CommonArgs:
-    tracker: Path
-    credentials: Path
-    token: Path
-    email_column: str
-    town: str
-    checkin: str
-    checkout: str
-    guests: str
-    children: str
-    sender_name: str
-    from_email: Optional[str]
 
 
 class RateLimiter:
@@ -213,26 +122,12 @@ class RateLimiter:
             sleep_for = 60 - (now - self.calls[0]) + 0.25
             time.sleep(max(sleep_for, 0.25))
 
+
 def normalize_email_address(value: str) -> str:
     if not value:
         return ""
     _name, addr = email.utils.parseaddr(value)
     return (addr or value).strip().lower()
-
-def build_sender_fallback_query(row: dict) -> str:
-    contact_email = normalize_email_address(row.get("email", ""))
-    sent_at = (row.get("sent_at") or "").strip()
-
-    parts = []
-    if contact_email:
-        parts.append(f"from:{contact_email}")
-
-    if sent_at:
-        # Gmail query expects YYYY/MM/DD
-        date_part = sent_at[:10].replace("-", "/")
-        parts.append(f"after:{date_part}")
-
-    return " ".join(parts).strip()
 
 
 def extract_message_metadata(message: dict) -> tuple[str, str, str, str]:
@@ -246,74 +141,14 @@ def extract_message_metadata(message: dict) -> tuple[str, str, str, str]:
     internal_date_ms = message.get("internalDate")
     received_at = ""
     if internal_date_ms:
-        received_at = datetime.fromtimestamp(
-            int(internal_date_ms) / 1000,
-            tz=timezone.utc
-        ).replace(microsecond=0).isoformat()
+        received_at = (
+            datetime.fromtimestamp(int(internal_date_ms) / 1000, tz=UTC)
+            .replace(microsecond=0)
+            .isoformat()
+        )
 
     return from_value, subject_value, snippet, received_at
 
-
-def get_inbound_messages_from_thread(thread: dict) -> list[dict]:
-    messages = thread.get("messages", [])
-    return [m for m in messages if "SENT" not in set(m.get("labelIds", []))]
-
-
-def find_reply_by_sender_fallback(service, row: dict, verbose: bool = False) -> tuple[dict, str]:
-    """
-    Returns:
-      (message_dict, matched_via)
-    or
-      ({}, "")
-    """
-    query = build_sender_fallback_query(row)
-    if not query:
-        return {}, ""
-
-    if verbose:
-        print(f"sender fallback query: {query}")
-
-    result = service.users().messages().list(
-        userId="me",
-        q=query,
-        maxResults=10,
-    ).execute()
-
-    messages = result.get("messages", [])
-    if not messages:
-        return {}, ""
-
-    contact_email = normalize_email_address(row.get("email", ""))
-    candidates = []
-
-    for m in messages:
-        try:
-            full = service.users().messages().get(
-                userId="me",
-                id=m["id"],
-                format="full",
-            ).execute()
-        except Exception:
-            continue
-
-        label_ids = set(full.get("labelIds", []))
-        if "SENT" in label_ids:
-            continue
-
-        payload = full.get("payload", {}) or {}
-        headers = payload.get("headers", []) or []
-        from_header = get_message_header(headers, "From")
-        from_email = normalize_email_address(from_header)
-
-        # strict sender match first
-        if from_email and from_email == contact_email:
-            candidates.append(full)
-
-    if not candidates:
-        return {}, ""
-
-    candidates.sort(key=lambda m: int(m.get("internalDate", "0")))
-    return candidates[-1], "sender_fallback"
 
 def call_with_backoff(fn, limiter: RateLimiter, max_retries: int = 5, verbose: bool = False):
     for attempt in range(max_retries):
@@ -337,14 +172,14 @@ def call_with_backoff(fn, limiter: RateLimiter, max_retries: int = 5, verbose: b
             if not retryable or attempt == max_retries - 1:
                 raise
 
-            delay = min(90, (2 ** attempt) + random.uniform(0.5, 1.5))
+            delay = min(90, (2**attempt) + random.uniform(0.5, 1.5))
             if verbose:
-                print(f"Retryable error, sleeping {delay:.1f}s: {e}")
+                print(f"Retryable error, sleeping {delay:.1f}s")
             time.sleep(delay)
 
 
 def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def iso_now() -> str:
@@ -361,7 +196,7 @@ def format_short_german_date(value: str) -> str:
     return f"{dt.day}. {GERMAN_MONTHS[dt.month]}"
 
 
-def parse_isoish_datetime(value: str) -> Optional[datetime]:
+def parse_isoish_datetime(value: str) -> datetime | None:
     value = (value or "").strip()
     if not value:
         return None
@@ -375,14 +210,14 @@ def parse_isoish_datetime(value: str) -> Optional[datetime]:
         try:
             dt = datetime.strptime(value, fmt)
             if fmt == "%Y-%m-%d":
-                return dt.replace(tzinfo=timezone.utc)
+                return dt.replace(tzinfo=UTC)
             return dt
         except ValueError:
             pass
     return None
 
 
-def get_gmail_service(credentials_path: Path, token_path: Path):
+def get_gmail_service(credentials_path: Path, token_path: Path, interactive=True):
     creds = None
     if token_path.exists():
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
@@ -391,80 +226,30 @@ def get_gmail_service(credentials_path: Path, token_path: Path):
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
+            if not interactive:
+                raise ValueError("Gmail sign-in needed. Authorize interactively first.")
             flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), SCOPES)
             creds = flow.run_local_server(port=0)
-        token_path.write_text(creds.to_json(), encoding="utf-8")
+        with atomic_file(token_path) as f:
+            f.write(creds.to_json())
 
     return build("gmail", "v1", credentials=creds)
-
-
-def load_csv(path: Path) -> List[Dict[str, str]]:
-    with path.open("r", newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
-
-
-def save_csv(path: Path, rows: List[Dict[str, str]]) -> None:
-    if not rows:
-        return
-
-    fieldnames = list(rows[0].keys())
-    for col in TRACKING_COLUMNS:
-        if col not in fieldnames:
-            fieldnames.append(col)
-
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def ensure_defaults(row: Dict[str, str]) -> None:
-    defaults = {col: "" for col in TRACKING_COLUMNS}
-    defaults.update({"reply_count": "0"})
-    for k, v in defaults.items():
-        row.setdefault(k, v)
-
-
-def render_initial_subject(args: CommonArgs) -> str:
-    return DEFAULT_SUBJECT.format(
-        checkin_short=format_short_german_date(args.checkin),
-        checkout_full=format_german_date(args.checkout),
-    )
-
-
-def render_initial_body(args: CommonArgs, template: str) -> str:
-    return template.format(
-        town=args.town,
-        checkin=args.checkin,
-        checkout=args.checkout,
-        checkin_de=format_german_date(args.checkin),
-        checkout_de=format_german_date(args.checkout),
-        guests=args.guests,
-        children=args.children,
-        sender_name=args.sender_name,
-    )
-
-
-def render_followup_body(args: CommonArgs, template: str) -> str:
-    return template.format(
-        checkin_de=format_german_date(args.checkin),
-        checkout_de=format_german_date(args.checkout),
-        child_age=args.children,
-        sender_name=args.sender_name,
-    )
 
 
 def build_email_message(
     to_email: str,
     subject: str,
     body: str,
-    from_email: Optional[str] = None,
-    thread_id: Optional[str] = None,
-    in_reply_to: Optional[str] = None,
-    references: Optional[str] = None,
-) -> Dict:
+    from_email: str | None = None,
+    thread_id: str | None = None,
+    in_reply_to: str | None = None,
+    references: str | None = None,
+    message_id: str | None = None,
+) -> dict:
     msg = EmailMessage()
     msg["To"] = to_email
+    if message_id:
+        msg["Message-ID"] = message_id
     msg["Subject"] = subject
     msg["Date"] = format_datetime(now_utc())
     if from_email:
@@ -487,11 +272,12 @@ def create_draft(
     to_email: str,
     subject: str,
     body: str,
-    from_email: Optional[str] = None,
-    thread_id: Optional[str] = None,
-    in_reply_to: Optional[str] = None,
-    references: Optional[str] = None,
-) -> Dict:
+    from_email: str | None = None,
+    thread_id: str | None = None,
+    in_reply_to: str | None = None,
+    references: str | None = None,
+    message_id: str | None = None,
+) -> dict:
     payload = build_email_message(
         to_email=to_email,
         subject=subject,
@@ -500,48 +286,20 @@ def create_draft(
         thread_id=thread_id,
         in_reply_to=in_reply_to,
         references=references,
+        message_id=message_id,
     )
     return service.users().drafts().create(userId="me", body={"message": payload}).execute()
 
 
-def send_draft(service, draft_id: str) -> Dict:
+def send_draft(service, draft_id: str) -> dict:
     return service.users().drafts().send(userId="me", body={"id": draft_id}).execute()
 
 
-def get_message_header(headers: List[Dict[str, str]], name: str) -> str:
+def get_message_header(headers: list[dict[str, str]], name: str) -> str:
     for h in headers:
         if h.get("name", "").lower() == name.lower():
             return h.get("value", "")
     return ""
-
-
-def get_thread_reply_metadata(service, thread_id: str) -> Tuple[str, str, str]:
-    thread = service.users().threads().get(
-        userId="me",
-        id=thread_id,
-        format="metadata",
-        metadataHeaders=["Subject", "Message-ID", "References"],
-    ).execute()
-
-    messages = thread.get("messages", [])
-    if not messages:
-        raise RuntimeError(f"No messages in thread {thread_id}")
-
-    last = messages[-1]
-    headers = last.get("payload", {}).get("headers", [])
-    subject = get_message_header(headers, "Subject")
-    message_id_header = get_message_header(headers, "Message-ID")
-    references = get_message_header(headers, "References")
-
-    if not subject or not message_id_header:
-        raise RuntimeError(f"Missing subject or message-id in thread {thread_id}")
-
-    if references:
-        references = f"{references} {message_id_header}".strip()
-    else:
-        references = message_id_header
-
-    return subject, message_id_header, references
 
 
 def decode_gmail_body_data(data: str) -> str:
@@ -563,6 +321,8 @@ def html_to_text(html: str) -> str:
 
 
 def extract_text_from_payload(payload: dict) -> str:
+    if payload.get("filename"):
+        return ""
     mime_type = payload.get("mimeType", "")
     body = payload.get("body", {}) or {}
 
@@ -578,6 +338,8 @@ def extract_text_from_payload(payload: dict) -> str:
     for part in parts:
         part_text = extract_text_from_payload(part)
         if part_text:
+            if mime_type == "multipart/alternative" and part.get("mimeType") == "text/plain":
+                return part_text
             texts.append(part_text)
 
     return "\n".join(t for t in texts if t).strip()
@@ -611,847 +373,776 @@ def strip_quoted_text(text: str) -> str:
     return text
 
 
-def get_latest_inbound_full_message(service, thread_id: str) -> Tuple[dict, str]:
-    thread = service.users().threads().get(
-        userId="me",
-        id=thread_id,
-        format="full",
-    ).execute()
+EN_INITIAL = """Dear reservations team,
 
-    messages = thread.get("messages", [])
-    inbound = [m for m in messages if "SENT" not in set(m.get("labelIds", []))]
-    if not inbound:
-        return {}, ""
+Do you have availability in {town} from {checkin} to {checkout}?
+Adults: {guests}. Children: {children}.
+{preferences}
 
-    latest = inbound[-1]
-    payload = latest.get("payload", {}) or {}
-    text = extract_text_from_payload(payload)
-    return latest, text
+Please include room options, total stay cost, breakfast and cancellation terms.
 
+Thank you,
+{sender_name}"""
+EN_FOLLOWUP = """Dear reservations team,
 
-POSITIVE_PATTERNS = [
-    r"\bverfügbar\b",
-    r"\bfrei\b",
-    r"\bangebot\b",
-    r"\bpreis\b",
-    r"\bkosten\b",
-    r"\bgesamtpreis\b",
-    r"\bapartment\b",
-    r"\bzimmer\b",
-    r"\bwir können\b",
-    r"\bwir haben\b",
-]
+Could you please confirm availability and price from {checkin} to {checkout}?
+Adults: {guests}. Children: {children}. {preferences}
 
-NEGATIVE_PATTERNS = [
-    r"\bleider nicht\b",
-    r"\bkeine verfügbarkeit\b",
-    r"\bausgebucht\b",
-    r"\bnicht verfügbar\b",
-    r"\bfully booked\b",
-]
+Thank you,
+{sender_name}"""
 
 
-def classify_reply(snippet: str) -> Tuple[str, str]:
-    text = (snippet or "").lower()
+def render(config, row, kind, template=None):
+    german = config["language"] == "de"
+    values = dict(
+        config,
+        checkin_de=format_german_date(config["checkin"]),
+        checkout_de=format_german_date(config["checkout"]),
+        checkin_short=format_short_german_date(config["checkin"]),
+        checkout_full=format_german_date(config["checkout"]),
+        child_age=config["children"],
+        hotel=row.get("canonical_name") or row.get("name", ""),
+    )
+    if not values["preferences"]:
+        values["preferences"] = (
+            "Wir bevorzugen eine familienfreundliche Unterkunft mit Küchenzeile und separatem Schlafzimmer."
+            if german
+            else "We prefer a family room or apartment with a kitchenette and separate bedroom."
+        )
+    subject = DEFAULT_SUBJECT if german else "Availability enquiry – {checkin} to {checkout}"
+    if kind == "initial":
+        default = DEFAULT_INITIAL_TEMPLATE if german else EN_INITIAL
+    elif kind == "follow_up":
+        default = DEFAULT_FOLLOWUP_TEMPLATE if german else EN_FOLLOWUP
+    else:
+        values["questions"] = ", ".join(offers.questions(row, config["language"]))
+        default = (
+            "Vielen Dank für Ihr Angebot. Könnten Sie bitte folgende Punkte bestätigen?"
+            "\n\n{questions}\n\nMit freundlichen Grüßen\n{sender_name}"
+            if german
+            else "Thank you for your offer. Could you please confirm the following?"
+            "\n\n{questions}\n\nKind regards,\n{sender_name}"
+        )
+    return subject.format(**values), (template or default).format(**values)
 
-    if any(re.search(p, text) for p in NEGATIVE_PATTERNS):
-        return "declined", "negative"
-    if any(re.search(p, text) for p in POSITIVE_PATTERNS):
-        return "quote_received", "positive"
-    return "reply_received", "neutral"
+
+def header(message, name):
+    return get_message_header(message.get("payload", {}).get("headers", []), name)
 
 
-def interpret_reply_with_gemini(
-    client: genai.Client,
-    reply_text: str,
-    *,
-    town: str,
-    checkin: str,
-    checkout: str,
-    guests: str,
-    children: str,
-    model: str,
-) -> dict:
-    prompt = f"""
-You extract structured booking information from hotel email replies.
-
-Return JSON only.
-
-Inquiry context:
-- Destination: {town}
-- Check-in: {checkin}
-- Check-out: {checkout}
-- Guests: {guests}
-- Children: {children}
-- Preferences: family-friendly room or apartment, kitchenette, separate bedroom
-
-Classification rules:
-- quote_received = clear availability plus a price or clearly bookable priced offer
-- offer_received = clear availability but no clear full price
-- declined = unavailable / sold out / no availability
-- waitlist = waitlist or on-request style response
-- needs_clarification = hotel asks for more information before making an offer
-- reply_received = replied but none of the above fits clearly
-
-For breakfast_included, kitchenette, separate_bedroom use only:
-yes / no / unknown
-
-If information is missing, return empty string, false, or unknown as appropriate.
-
-Hotel reply:
-\"\"\"
-{reply_text}
-\"\"\"
-""".strip()
-
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config={
-            "temperature": 0.2,
-            "response_mime_type": "application/json",
-            "response_json_schema": GEMINI_REPLY_SCHEMA,
-        },
+def get_thread(service, thread_id):
+    return (
+        service.users()
+        .threads()
+        .get(
+            userId="me",
+            id=thread_id,
+            format="metadata",
+            metadataHeaders=[
+                "Subject",
+                "From",
+                "To",
+                "Message-ID",
+                "In-Reply-To",
+                "References",
+                "Auto-Submitted",
+            ],
+        )
+        .execute()["messages"]
     )
 
-    text = (response.text or "").strip()
-    if not text:
-        raise RuntimeError("Gemini returned empty output.")
 
-    return json.loads(text)
+def inbound(message):
+    return not {"SENT", "DRAFT"}.intersection(message.get("labelIds", []))
 
 
-def safe_int(value: str) -> int:
-    try:
-        return int((value or "").strip())
-    except Exception:
-        return 0
+def sent_time(row):
+    return parse_isoish_datetime(row.get("sent_at", ""))
 
 
-def draft_initial(args_ns) -> int:
-    args = CommonArgs(
-        tracker=Path(args_ns.tracker),
-        credentials=Path(args_ns.credentials),
-        token=Path(args_ns.token),
-        email_column=args_ns.email_column,
-        town=args_ns.town,
-        checkin=args_ns.checkin,
-        checkout=args_ns.checkout,
-        guests=args_ns.guests,
-        children=args_ns.children,
-        sender_name=args_ns.sender_name,
-        from_email=args_ns.from_email,
-    )
+def received_ms(message):
+    return int(message["internalDate"])
 
-    rows = load_csv(args.tracker)
-    if not rows:
-        print("Tracker CSV is empty.")
-        return 1
 
-    for row in rows:
-        ensure_defaults(row)
+def sender_messages(service, row):
+    sent = sent_time(row)
+    if not sent or not valid_email(row["email"]):
+        raise ValueError("Check original recipient and sent time")
+    query = f"from:{row['email']} after:{int(sent.timestamp()) - 1} -in:sent -in:drafts"
+    messages = service.users().messages()
+    page = messages.list(userId="me", q=query, maxResults=50).execute()
+    if page.get("nextPageToken"):
+        raise ValueError("Too many sender matches. Check this conversation manually.")
+    matches = []
+    for item in page.get("messages", []):
+        message = messages.get(
+            userId="me",
+            id=item["id"],
+            format="metadata",
+            metadataHeaders=["Subject", "From", "In-Reply-To", "References", "Auto-Submitted"],
+        ).execute()
+        if (
+            inbound(message)
+            and received_ms(message) >= int(sent.timestamp() * 1000)
+            and normalize_email_address(header(message, "From")) == row["email"]
+        ):
+            matches.append(message)
+    return matches
 
-    template = Path(args_ns.template_file).read_text(encoding="utf-8") if args_ns.template_file else DEFAULT_INITIAL_TEMPLATE
-    subject = render_initial_subject(args)
-    body = render_initial_body(args, template)
 
-    service = None if args_ns.dry_run else get_gmail_service(args.credentials, args.token)
-
-    seen_emails = set()
-    created = 0
-
-    for i, row in enumerate(rows, start=1):
-        email = (row.get(args.email_column) or "").strip()
-        normalized = email.lower()
-
-        if not email:
-            row["draft_status"] = "skipped_no_email"
-            row["outreach_status"] = "blocked_no_email"
+def conversation(service, row):
+    if row.get("draft_to") and row["draft_to"] != row["email"]:
+        raise ValueError("Original recipient changed. Check tracker.")
+    if not row.get("gmail_thread_id") or not sent_time(row):
+        raise ValueError("Missing Gmail thread or sent timestamp")
+    messages = get_thread(service, row["gmail_thread_id"])
+    since = int(sent_time(row).timestamp() * 1000)
+    replies = {m["id"]: (m, "thread") for m in messages if inbound(m) and received_ms(m) >= since}
+    ambiguous = []
+    original = next((m for m in messages if m["id"] == row.get("gmail_message_id")), {})
+    reference = header(original, "Message-ID")
+    if not original or "SENT" not in original.get("labelIds", []):
+        raise ValueError("Original sent message missing from thread")
+    for m in sender_messages(service, row):
+        if m["id"] in replies:
             continue
-
-        if args_ns.only_missing and (row.get("draft_status") or "").strip():
-            continue
-
-        if normalized in seen_emails:
-            row["draft_status"] = "skipped_duplicate_email"
-            row["dedupe_status"] = "duplicate_email"
-            row["dedupe_master_email"] = normalized
-            row["outreach_status"] = "deduped_to_master"
-            continue
-
-        row["subject_line"] = subject
-
-        if args_ns.dry_run:
-            print("=" * 80)
-            print(f"[{i}] TO: {email}")
-            print(f"SUBJECT: {subject}\n")
-            print(body)
-            row["draft_status"] = "dry_run"
+        refs = (header(m, "In-Reply-To") + " " + header(m, "References")).split()
+        if (reference and reference in refs) or m["id"] in row.get(
+            "approved_reply_ids", ""
+        ).split():
+            replies[m["id"]] = (m, "sender_fallback")
         else:
-            result = create_draft(service, email, subject, body, args.from_email)
-            row["draft_status"] = "draft_created"
-            row["draft_id"] = result.get("id", "")
-            msg = result.get("message", {})
-            row["gmail_thread_id"] = msg.get("threadId", "")
-            print(f"[{i}] Draft created for {email}")
-
-        row["dedupe_status"] = "master"
-        row["dedupe_master_email"] = normalized
-        row["outreach_status"] = "draft_created"
-        row["sent_status"] = "not_sent"
-        row["response_status"] = row["response_status"] or "no_response_yet"
-        row["quote_status"] = row["quote_status"] or "no_quote_yet"
-        row["follow_up_status"] = row["follow_up_status"] or "not_needed_yet"
-
-        seen_emails.add(normalized)
-        created += 1
-        if args_ns.limit and created >= args_ns.limit:
-            break
-
-    save_csv(args.tracker, rows)
-    print(f"Processed {created} recipient(s).")
-    return 0
+            if m["id"] not in row.get("ignored_reply_ids", "").split():
+                ambiguous.append(m["id"])
+    return (
+        messages,
+        sorted(replies.values(), key=lambda pair: received_ms(pair[0])),
+        sorted(ambiguous),
+    )
 
 
-def send_initial_drafts(args_ns) -> int:
-    tracker = Path(args_ns.tracker)
-    rows = load_csv(tracker)
-    if not rows:
-        print("Tracker CSV is empty.")
-        return 1
+def field(kind, suffix):
+    return ("" if kind == "initial" else kind + "_") + suffix
 
-    for row in rows:
-        ensure_defaults(row)
 
-    service = get_gmail_service(Path(args_ns.credentials), Path(args_ns.token))
-    sent = 0
-    failed = 0
+def status_key(kind):
+    return "draft_status" if kind == "initial" else kind + "_status"
 
-    for i, row in enumerate(rows, start=1):
-        draft_id = (row.get("draft_id") or "").strip()
-        draft_status = (row.get("draft_status") or "").strip()
-        if not draft_id or draft_status != "draft_created":
+
+def has_initial(row):
+    return bool(
+        row.get("draft_id")
+        or row.get("sent_at")
+        or row.get("gmail_message_id")
+        or row.get("sent_status") == "sent"
+        or row.get("response_status") == "reply_received"
+        or row.get("draft_status")
+        in {"creating", "sending", "draft_created", "sent_from_draft", "send_failed"}
+    )
+
+
+def due(row, days):
+    date_sent = sent_time(row)
+    if date_sent:
+        return date_sent + timedelta(days=days)
+    return None
+
+
+def retire_clarification(row, latest_reply_id):
+    """Keep earlier drafts for audit, without blocking a different parent reply."""
+    parent = row.get("clarification_parent_id")
+    status = row.get("clarification_status")
+    if not parent or not latest_reply_id or parent == latest_reply_id:
+        return
+    # Uncertain Gmail writes must still go through recovery first.
+    if status not in {"draft_created", "cancelled", "sent"}:
+        return
+    history = json.loads(row.get("previous_clarifications_json") or "[]")
+    previous = {
+        key.removeprefix("clarification_"): row.pop(key)
+        for key in list(row)
+        if key.startswith("clarification_")
+    }
+    if status == "draft_created":
+        previous["status"] = "cancelled"
+    history.append(previous)
+    row["previous_clarifications_json"] = json.dumps(history)
+
+
+def ready(row, kind, days):
+    if not eligible(row):
+        return False
+    if kind == "initial":
+        return not has_initial(row)
+    if row.get("sent_status") != "sent" or row.get("ambiguous_replies"):
+        return False
+    if row.get(field(kind, "draft_id")) or row.get(status_key(kind)) in {
+        "creating",
+        "sending",
+        "sent",
+        "cancelled",
+    }:
+        return False
+    if kind == "follow_up":
+        when = due(row, days)
+        return bool(
+            when and now_utc() >= when and row.get("response_status", "") in {"", "no_response_yet"}
+        )
+    return bool(
+        row.get("quote_status") in {"quote_received", "offer_received"}
+        and not row.get("interpretation_error")
+        and offers.questions(row, "en")
+        and row.get("last_reply_id")
+    )
+
+
+def reply_target(service, row, kind):
+    messages, replies, ambiguous = conversation(service, row)
+    if ambiguous:
+        raise ValueError("Unmatched sender mail. Sync and check before contacting.")
+    if kind == "follow_up":
+        if replies:
+            raise ValueError("A reply arrived. Sync before following up.")
+        target = next(m for m in messages if m["id"] == row["gmail_message_id"])
+    else:
+        if not replies or replies[-1][0]["id"] != row["last_reply_id"]:
+            raise ValueError("The reply changed. Sync before asking for clarification.")
+        target = replies[-1][0]
+    thread = (
+        messages
+        if target["threadId"] == row["gmail_thread_id"]
+        else get_thread(service, target["threadId"])
+    )
+    if any(
+        "SENT" in m.get("labelIds", [])
+        and m["id"] != target["id"]
+        and received_ms(m) >= received_ms(target)
+        for m in thread
+    ):
+        raise ValueError("Another outgoing message was sent. Check the conversation.")
+    if not header(target, "Message-ID") or not header(target, "Subject"):
+        raise ValueError("Thread is missing subject or Message-ID")
+    return target
+
+
+def draft(service, tracker, row, kind, template, dry_run):
+    config = tracker.config
+    subject, body = render(config, row, kind, template)
+    extra = {}
+    if dry_run:
+        print(f"Preview for {row['email']}\n{subject}\n{body}")
+        return
+    if kind != "initial":
+        target = reply_target(service, row, kind)
+        message_id = header(target, "Message-ID")
+        subject = header(target, "Subject")
+        extra = dict(
+            thread_id=target["threadId"],
+            in_reply_to=message_id,
+            references=(header(target, "References") + " " + message_id).strip(),
+        )
+        row[field(kind, "parent_id")] = target["id"]
+        row[field(kind, "thread_id")] = target["threadId"]
+    rfc = f"<{uuid.uuid4().hex}@hotel-outreach.local>"
+    row[status_key(kind)] = "creating"
+    row[field(kind, "draft_to")] = row["email"]
+    row[field(kind, "draft_subject")] = subject
+    row[field(kind, "draft_rfc")] = rfc
+    row[field(kind, "draft_created_at")] = iso_now()
+    tracker.save(row)
+    result = create_draft(
+        service, row["email"], subject, body, config["from_email"] or None, message_id=rfc, **extra
+    )
+    row[field(kind, "draft_id")] = result["id"]
+    row[status_key(kind)] = "draft_created"
+    if kind == "initial":
+        row.update(
+            gmail_thread_id=result["message"].get("threadId", ""),
+            subject_line=subject,
+            outreach_status="draft_created",
+            dedupe_status="master",
+            sent_status="not_sent",
+        )
+    tracker.save(row)
+
+
+def mark_sent(row, kind, sent):
+    stamp = (
+        datetime.fromtimestamp(received_ms(sent) / 1000, tz=UTC).isoformat()
+        if sent.get("internalDate")
+        else iso_now()
+    )
+    if kind == "initial":
+        row.update(
+            sent_status="sent",
+            draft_status="sent_from_draft",
+            sent_at=stamp,
+            outreach_status="sent",
+            gmail_thread_id=sent["threadId"],
+            gmail_message_id=sent["id"],
+            response_status="no_response_yet",
+            quote_status="no_quote_yet",
+        )
+    else:
+        row[status_key(kind)] = "sent"
+        row[field(kind, "sent_at")] = stamp
+        row[field(kind, "message_id")] = sent["id"]
+
+
+def check_recipient(message, row, kind):
+    headers = message["payload"]["headers"]
+    tos = [h["value"] for h in headers if h["name"].lower() == "to"]
+    recipients = [address.lower() for _, address in getaddresses(tos)]
+    if (
+        recipients != [row["email"]]
+        or any(h["name"].lower() in {"cc", "bcc"} for h in headers)
+        or row.get(field(kind, "draft_to"), row["email"]) != row["email"]
+    ):
+        raise ValueError("Draft recipient changed or contains extra recipients")
+    subject = row.get(field(kind, "draft_subject")) or row.get("subject_line")
+    if not subject or header(message, "Subject") != subject:
+        raise ValueError("Draft subject changed. Check trip and Gmail draft.")
+
+
+def send(service, tracker, row, kind, dry_run):
+    draft_id = row[field(kind, "draft_id")]
+    if dry_run:
+        print(f"Would send {kind} draft {draft_id} to {row['email']}")
+        return
+    message = (
+        service.users().drafts().get(userId="me", id=draft_id, format="full").execute()["message"]
+    )
+    check_recipient(message, row, kind)
+    if kind != "initial":
+        if row.get("ambiguous_replies") or (
+            kind == "follow_up" and row.get("response_status") not in {"", None, "no_response_yet"}
+        ):
+            raise ValueError("Stale follow-up draft")
+        current = reply_target(service, row, kind)
+        if (
+            current["id"] != row.get(field(kind, "parent_id"))
+            or message.get("threadId") != current["threadId"]
+        ):
+            raise ValueError("Draft no longer targets the current message")
+    row[status_key(kind)] = "sending"
+    tracker.save(row)
+    sent = send_draft(service, draft_id)
+    mark_sent(row, kind, sent)
+    tracker.save(row)
+
+
+def recover(service, tracker, row):
+    changed = False
+    for kind in ("initial", "follow_up", "clarification"):
+        state = row.get(status_key(kind))
+        if state not in {"creating", "draft_created", "sending", "send_failed"}:
             continue
-
-        if args_ns.dry_run:
-            print(f"[{i}] Would send draft {draft_id}")
-            continue
-
-        try:
-            result = send_draft(service, draft_id)
-            row["sent_status"] = "sent"
-            row["sent_at"] = iso_now()
-            row["draft_status"] = "sent_from_draft"
-            row["outreach_status"] = "sent"
-            row["gmail_message_id"] = result.get("id", "")
-            row["gmail_thread_id"] = result.get("threadId", row.get("gmail_thread_id", ""))
-            print(f"[{i}] Sent draft {draft_id}")
-            sent += 1
-        except Exception as e:
-            row["draft_status"] = "send_failed"
-            row["outreach_status"] = "send_failed"
-            row["response_summary"] = f"send error: {type(e).__name__}: {e}"
-            print(f"[{i}] Failed to send draft {draft_id}: {e}")
-            failed += 1
-
-        if args_ns.limit and sent >= args_ns.limit:
-            break
-
-    save_csv(tracker, rows)
-    print(f"Sent {sent} draft(s), failed {failed}.")
-    return 0
-
-
-def recover_sent_status(args_ns) -> int:
-    tracker = Path(args_ns.tracker)
-    rows = load_csv(tracker)
-    if not rows:
-        print("Tracker CSV is empty.")
-        return 1
-
-    for row in rows:
-        ensure_defaults(row)
-
-    service = get_gmail_service(Path(args_ns.credentials), Path(args_ns.token))
-    recovered = 0
-
-    for i, row in enumerate(rows, start=1):
-        thread_id = (row.get("gmail_thread_id") or "").strip()
-        sent_status = (row.get("sent_status") or "").strip()
-
-        if sent_status == "sent":
-            continue
-        if not thread_id:
-            continue
-
-        try:
-            thread = service.users().threads().get(
-                userId="me",
-                id=thread_id,
-                format="metadata",
-                metadataHeaders=["From", "Subject"],
-            ).execute()
-        except Exception as e:
-            print(f"[{i}] Could not read thread {thread_id}: {e}")
-            continue
-
-        messages = thread.get("messages", [])
-        sent_messages = [m for m in messages if "SENT" in set(m.get("labelIds", []))]
-
-        if sent_messages:
-            latest_sent = sent_messages[-1]
-            row["sent_status"] = "sent"
-            row["draft_status"] = "sent_from_draft"
-            row["outreach_status"] = "sent"
-            row["gmail_message_id"] = latest_sent.get("id", row.get("gmail_message_id", ""))
-
-            internal_date_ms = latest_sent.get("internalDate")
-            if internal_date_ms and not row.get("sent_at"):
-                row["sent_at"] = datetime.fromtimestamp(
-                    int(internal_date_ms) / 1000,
-                    tz=timezone.utc
-                ).replace(microsecond=0).isoformat()
-
-            print(f"[{i}] Recovered sent status for thread {thread_id}")
-            recovered += 1
-
-    save_csv(tracker, rows)
-    print(f"Recovered {recovered} sent row(s).")
-    return 0
-
-
-def sync_replies(args_ns) -> int:
-    tracker = Path(args_ns.tracker)
-    rows = load_csv(tracker)
-    if not rows:
-        print("Tracker CSV is empty.")
-        return 1
-
-    for row in rows:
-        ensure_defaults(row)
-
-    service = get_gmail_service(Path(args_ns.credentials), Path(args_ns.token))
-
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
-
-    gemini_client = genai.Client(api_key=api_key)
-    limiter = RateLimiter(rpm=args_ns.rpm)
-    updated = 0
-
-    for i, row in enumerate(rows, start=1):
-        thread_id = (row.get("gmail_thread_id") or "").strip()
-        sent_status = (row.get("sent_status") or "").strip().lower()
-
-        if sent_status != "sent":
-            if args_ns.verbose:
-                print(f"[{i}] skipped: sent_status={sent_status!r}")
-            continue
-
-        latest_reply = {}
-        matched_via = ""
-
-        # 1) Primary path: thread-based match
+        thread_id = row.get("gmail_thread_id" if kind == "initial" else field(kind, "thread_id"))
+        rfc = row.get(field(kind, "draft_rfc"))
+        candidates = []
         if thread_id:
             try:
-                thread = service.users().threads().get(
-                    userId="me",
-                    id=thread_id,
-                    format="metadata",
-                    metadataHeaders=["From", "Subject"],
-                ).execute()
-
-                messages = thread.get("messages", [])
-                if args_ns.verbose:
-                    print(f"[{i}] thread {thread_id}: total_messages={len(messages)}")
-
-                inbound = get_inbound_messages_from_thread(thread)
-                if args_ns.verbose:
-                    print(f"[{i}] inbound_messages={len(inbound)}")
-
-                if inbound:
-                    latest_reply = inbound[-1]
-                    matched_via = "thread"
-            except Exception as e:
-                row["response_summary"] = f"thread read error: {type(e).__name__}: {e}"
-                if args_ns.verbose:
-                    print(f"[{i}] thread read failed for {thread_id}: {e}")
-
-        # 2) Fallback path: sender-email search if thread path found nothing
-        if not latest_reply:
-            fallback_message, fallback_mode = find_reply_by_sender_fallback(
-                service=service,
-                row=row,
-                verbose=args_ns.verbose,
-            )
-            if fallback_message:
-                latest_reply = fallback_message
-                matched_via = fallback_mode
-                if args_ns.verbose:
-                    print(f"[{i}] matched via sender fallback")
-
-        if not latest_reply:
-            if args_ns.verbose:
-                print(f"[{i}] skipped: no reply found via thread or sender fallback")
-            continue
-
-        from_value, subject_value, snippet, received_at = extract_message_metadata(latest_reply)
-        from_email = normalize_email_address(from_value)
-
-        prev_reply_count = int((row.get("reply_count") or "0").strip() or "0")
-        prev_received_at = (row.get("response_received_at") or "").strip()
-
-        # For sender fallback, we may not know full reply count in thread, so be conservative
-        inferred_reply_count = prev_reply_count + 1 if matched_via == "sender_fallback" and prev_received_at != received_at else max(prev_reply_count, 1)
-
-        if prev_received_at == received_at and matched_via == (row.get("matched_via") or ""):
-            if args_ns.verbose:
-                print(f"[{i}] reply already synced")
-            continue
-
-        # Fetch full body
-        full_text = ""
-        try:
-            if matched_via == "thread" and thread_id:
-                _latest_full_message, full_text = get_latest_inbound_full_message(service, thread_id)
-            else:
-                payload = latest_reply.get("payload", {}) or {}
-                full_text = extract_text_from_payload(payload)
-        except Exception as e:
-            row["quote_notes"] = f"full body fetch error: {type(e).__name__}: {e}"
-
-        reply_text = (full_text or "").strip() or (snippet or "").strip()
-        reply_text = strip_quoted_text(reply_text) or reply_text
-
-        try:
-            interpretation = call_with_backoff(
-                lambda: interpret_reply_with_gemini(
-                    client=gemini_client,
-                    reply_text=reply_text,
-                    town=args_ns.town,
-                    checkin=args_ns.checkin,
-                    checkout=args_ns.checkout,
-                    guests=args_ns.guests,
-                    children=args_ns.children,
-                    model=args_ns.model,
-                ),
-                limiter=limiter,
-                verbose=args_ns.verbose,
-            )
-        except Exception as e:
-            quote_status, signal = classify_reply(snippet)
-            interpretation = {
-                "response_status": "reply_received",
-                "quote_status": quote_status,
-                "price_amount": "",
-                "currency": "",
-                "breakfast_included": "unknown",
-                "cancellation_policy": "",
-                "room_type": "",
-                "kitchenette": "unknown",
-                "separate_bedroom": "unknown",
-                "needs_follow_up": False,
-                "summary": f"Gemini fallback used. Snippet: {(snippet or '')[:180]}",
-            }
-            existing_notes = (row.get("quote_notes") or "").strip()
-            err_note = f"Gemini error: {type(e).__name__}: {e}"
-            row["quote_notes"] = f"{existing_notes} | {err_note}".strip(" |")
-            row["reply_positive_signal"] = signal
-
-        row["reply_count"] = str(inferred_reply_count if matched_via == "sender_fallback" else max(prev_reply_count, 1))
-        if matched_via == "thread" and thread_id:
-            try:
-                thread_full = service.users().threads().get(
-                    userId="me",
-                    id=thread_id,
-                    format="metadata",
-                ).execute()
-                inbound_count = len(get_inbound_messages_from_thread(thread_full))
-                row["reply_count"] = str(inbound_count)
-            except Exception:
-                pass
-
-        row["response_status"] = interpretation.get("response_status", "reply_received")
-        row["response_received_at"] = received_at
-        row["last_reply_from"] = from_value
-        row["last_reply_from_email"] = from_email
-        row["last_reply_subject"] = subject_value
-        row["last_reply_snippet"] = snippet
-        row["response_summary"] = interpretation.get("summary", "") or (snippet[:180] if snippet else "")
-        row["outreach_status"] = "replied"
-        row["matched_via"] = matched_via
-
-        row["quote_status"] = interpretation.get("quote_status", "reply_received")
-        row["quote_amount"] = interpretation.get("price_amount", "") or ""
-        row["quote_currency"] = interpretation.get("currency", "") or ""
-        row["quote_notes"] = interpretation.get("summary", "") or row.get("quote_notes", "")
-
-        row["breakfast_included"] = interpretation.get("breakfast_included", "unknown")
-        row["cancellation_policy"] = interpretation.get("cancellation_policy", "") or ""
-        row["room_type"] = interpretation.get("room_type", "") or ""
-        row["kitchenette"] = interpretation.get("kitchenette", "unknown")
-        row["separate_bedroom"] = interpretation.get("separate_bedroom", "unknown")
-
-        needs_follow_up = bool(interpretation.get("needs_follow_up", False))
-        row["follow_up_status"] = "needs_review" if needs_follow_up else "not_needed_replied"
-
-        quote_status = row["quote_status"]
-        if quote_status in {"quote_received", "offer_received"}:
-            row["reply_positive_signal"] = "positive"
-        elif quote_status == "declined":
-            row["reply_positive_signal"] = "negative"
+                candidates = get_thread(service, thread_id)
+            except Exception as exc:
+                if getattr(getattr(exc, "resp", None), "status", None) != 404:
+                    raise
+        if rfc:
+            api = service.users().messages()
+            found = api.list(userId="me", q="in:sent rfc822msgid:" + rfc.strip("<>")).execute()
+            for item in found.get("messages", []):
+                candidates.append(api.get(userId="me", id=item["id"], format="metadata").execute())
+        for message in candidates:
+            if "SENT" not in message.get("labelIds", []):
+                continue
+            if rfc and header(message, "Message-ID") != rfc:
+                continue
+            if not rfc and kind != "initial":
+                continue
+            check_recipient(message, row, kind)
+            mark_sent(row, kind, message)
+            tracker.save(row)
+            changed = True
+            break
         else:
-            row["reply_positive_signal"] = row.get("reply_positive_signal", "") or "neutral"
+            if state == "creating" and rfc:
+                api = service.users().drafts()
+                found = api.list(userId="me", q="rfc822msgid:" + rfc.strip("<>")).execute()
+                if len(found.get("drafts", [])) == 1:
+                    draft_id = found["drafts"][0]["id"]
+                    message = api.get(userId="me", id=draft_id, format="full").execute()["message"]
+                    check_recipient(message, row, kind)
+                    if header(message, "Message-ID") == rfc:
+                        row[field(kind, "draft_id")] = draft_id
+                        row[status_key(kind)] = "draft_created"
+                        if kind == "initial":
+                            row["gmail_thread_id"] = message["threadId"]
+                        tracker.save(row)
+                        changed = True
+    return changed
 
-        print(f"[{i}] Reply synced via {matched_via} -> {row['quote_status']}")
-        updated += 1
 
-        if args_ns.limit and updated >= args_ns.limit:
-            break
-
-    save_csv(tracker, rows)
-    print(f"Updated {updated} row(s) from replies.")
-    return 0
-
-def draft_followups(args_ns) -> int:
-    args = CommonArgs(
-        tracker=Path(args_ns.tracker),
-        credentials=Path(args_ns.credentials),
-        token=Path(args_ns.token),
-        email_column=args_ns.email_column,
-        town=args_ns.town,
-        checkin=args_ns.checkin,
-        checkout=args_ns.checkout,
-        guests=args_ns.guests,
-        children=args_ns.children,
-        sender_name=args_ns.sender_name,
-        from_email=args_ns.from_email,
-    )
-
-    rows = load_csv(args.tracker)
-    if not rows:
-        print("Tracker CSV is empty.")
-        return 1
-
-    for row in rows:
-        ensure_defaults(row)
-
-    template = Path(args_ns.template_file).read_text(encoding="utf-8") if args_ns.template_file else DEFAULT_FOLLOWUP_TEMPLATE
-    body = render_followup_body(args, template)
-
-    service = None if args_ns.dry_run else get_gmail_service(args.credentials, args.token)
-    created = 0
-
-    for i, row in enumerate(rows, start=1):
-        sent_status = (row.get("sent_status") or "").strip().lower()
-        response_status = (row.get("response_status") or "").strip().lower()
-        follow_up_status = (row.get("follow_up_status") or "").strip().lower()
-        sent_at = parse_isoish_datetime(row.get("sent_at", ""))
-        email = (row.get(args.email_column) or "").strip()
-        thread_id = (row.get("gmail_thread_id") or "").strip()
-
-        if sent_status != "sent":
+def sync(service, tracker, row, args, client, limiter):
+    _, replies, ambiguous = conversation(service, row)
+    ignored = set(row.get("ignored_reply_ids", "").split())
+    ambiguous = [mid for mid in ambiguous if mid not in ignored]
+    acceptance_changed = args.ignore_reply_id in ambiguous or args.accept_reply_id in ambiguous
+    if args.ignore_reply_id in ambiguous:
+        ignored.add(args.ignore_reply_id)
+        ambiguous.remove(args.ignore_reply_id)
+        row["ignored_reply_ids"] = " ".join(sorted(ignored))
+    if args.accept_reply_id in ambiguous:
+        accepted = args.accept_reply_id
+        row["approved_reply_ids"] = (row.get("approved_reply_ids", "") + " " + accepted).strip()
+        _, replies, ambiguous = conversation(service, row)
+        ambiguous = [mid for mid in ambiguous if mid not in ignored]
+    changed = False
+    if row.get("ambiguous_replies", "") != " ".join(ambiguous) or acceptance_changed:
+        row["ambiguous_replies"] = " ".join(ambiguous)
+        tracker.save(row)
+        changed = True
+    if ambiguous:
+        print(f"{row['email']} • review possible new threads: {', '.join(ambiguous)}")
+    seen = set(row.get("synced_ids", "").split())
+    errors = set(row.get("failed_ids", "").split())
+    for meta, via in replies:
+        mid = meta["id"]
+        if args.message_id and mid != args.message_id:
             continue
-        if response_status not in {"", "no_response_yet"}:
+        if mid in seen and not args.message_id and not (mid in errors and client is not None):
             continue
-        if follow_up_status in {"draft_created", "sent", "not_needed_replied"}:
-            continue
-        if not sent_at or not email or not thread_id:
-            continue
-
-        due = sent_at + timedelta(days=args_ns.followup_after_days)
-        row["follow_up_due_date"] = due.date().isoformat()
-        if now_utc() < due:
-            row["follow_up_status"] = "not_due_yet"
-            continue
-
-        if args_ns.dry_run:
-            print("=" * 80)
-            print(f"[{i}] FOLLOW-UP TO: {email}")
-            print(body)
-            row["follow_up_status"] = "dry_run"
-            created += 1
-            continue
-
-        subject, in_reply_to, references = get_thread_reply_metadata(service, thread_id)
-        result = create_draft(
-            service=service,
-            to_email=email,
-            subject=subject,
-            body=body,
-            from_email=args.from_email,
-            thread_id=thread_id,
-            in_reply_to=in_reply_to,
-            references=references,
+        message = service.users().messages().get(userId="me", id=mid, format="full").execute()
+        if not inbound(message) or message["id"] != mid:
+            raise ValueError("Unexpected message returned by Gmail")
+        sender, subject, snippet, received = extract_message_metadata(message)
+        text = extract_text_from_payload(message["payload"])
+        text = strip_quoted_text(text) or snippet
+        issues = []
+        if args.pdf:
+            pdfs, issues = offers.attachments(service, message)
+            text += "".join("\nAttached quotation:\n" + pdf for pdf in pdfs)
+        if args.quote_url:
+            text += "\nSelected quotation:\n" + offers.linked_text(args.quote_url)
+        if len(text) > offers.MAX_TEXT:
+            issues.append("Long message truncated")
+        error = ""
+        automated = header(message, "Auto-Submitted").lower() not in ("", "no") or (
+            normalize_email_address(sender).split("@")[0] in {"mailer-daemon", "postmaster"}
         )
-        row["follow_up_status"] = "draft_created"
-        row["follow_up_draft_id"] = result.get("id", "")
-        row["follow_up_draft_created_at"] = iso_now()
-        print(f"[{i}] Follow-up draft created for {email}")
-        created += 1
-
-        if args_ns.limit and created >= args_ns.limit:
-            break
-
-    save_csv(args.tracker, rows)
-    print(f"Created {created} follow-up draft(s).")
-    return 0
-
-
-def send_followup_drafts(args_ns) -> int:
-    tracker = Path(args_ns.tracker)
-    rows = load_csv(tracker)
-    if not rows:
-        print("Tracker CSV is empty.")
-        return 1
-
-    for row in rows:
-        ensure_defaults(row)
-
-    service = get_gmail_service(Path(args_ns.credentials), Path(args_ns.token))
-    sent = 0
-
-    for i, row in enumerate(rows, start=1):
-        draft_id = (row.get("follow_up_draft_id") or "").strip()
-        status = (row.get("follow_up_status") or "").strip()
-        if not draft_id or status != "draft_created":
-            continue
-
-        if args_ns.dry_run:
-            print(f"[{i}] Would send follow-up draft {draft_id}")
-            continue
-
-        send_draft(service, draft_id)
-        row["follow_up_status"] = "sent"
-        row["follow_up_sent_at"] = iso_now()
-        print(f"[{i}] Sent follow-up draft {draft_id}")
-        sent += 1
-
-        if args_ns.limit and sent >= args_ns.limit:
-            break
-
-    save_csv(tracker, rows)
-    print(f"Sent {sent} follow-up draft(s).")
-    return 0
-
-
-def dashboard(args_ns) -> int:
-    tracker = Path(args_ns.tracker)
-    rows = load_csv(tracker)
-    if not rows:
-        print("Tracker CSV is empty.")
-        return 1
-
-    for row in rows:
-        ensure_defaults(row)
-
-    total_rows = len(rows)
-    unique_masters = sum(1 for r in rows if (r.get("dedupe_status") or "").strip() == "master")
-    duplicate_rows = sum(1 for r in rows if (r.get("dedupe_status") or "").strip() == "duplicate_email")
-
-    draft_created = sum(1 for r in rows if (r.get("draft_status") or "").strip() == "draft_created")
-    draft_sent = sum(1 for r in rows if (r.get("draft_status") or "").strip() == "sent_from_draft")
-    sent_count = sum(1 for r in rows if (r.get("sent_status") or "").strip() == "sent")
-
-    replied_count = sum(1 for r in rows if (r.get("response_status") or "").strip() == "reply_received")
-    no_response_count = sum(1 for r in rows if (r.get("response_status") or "").strip() == "no_response_yet")
-
-    quote_received = sum(1 for r in rows if (r.get("quote_status") or "").strip() in {"quote_received", "offer_received"})
-    declined = sum(1 for r in rows if (r.get("quote_status") or "").strip() == "declined")
-    waitlist = sum(1 for r in rows if (r.get("quote_status") or "").strip() == "waitlist")
-    needs_clarification = sum(1 for r in rows if (r.get("quote_status") or "").strip() == "needs_clarification")
-
-    followup_draft_created = sum(1 for r in rows if (r.get("follow_up_status") or "").strip() == "draft_created")
-    followup_sent = sum(1 for r in rows if (r.get("follow_up_status") or "").strip() == "sent")
-
-    now = now_utc().date()
-    followup_due_rows = []
-    for r in rows:
-        due_raw = (r.get("follow_up_due_date") or "").strip()
-        follow_status = (r.get("follow_up_status") or "").strip().lower()
-        response_status = (r.get("response_status") or "").strip().lower()
-
-        if not due_raw:
-            continue
-        if response_status == "reply_received":
-            continue
-        if follow_status in {"draft_created", "sent", "not_needed_replied"}:
-            continue
-
-        try:
-            due_date = datetime.strptime(due_raw, "%Y-%m-%d").date()
-        except ValueError:
-            continue
-
-        if due_date <= now:
-            followup_due_rows.append(r)
-
-    total_replies = sum(safe_int(r.get("reply_count", "0")) for r in rows)
-
-    print("=" * 72)
-    print("HOTEL OUTREACH DASHBOARD")
-    print("=" * 72)
-    print(f"Tracker file:           {tracker}")
-    print(f"Total rows:             {total_rows}")
-    print(f"Unique recipients:      {unique_masters}")
-    print(f"Duplicate rows:         {duplicate_rows}")
-    print("-" * 72)
-    print(f"Initial drafts ready:   {draft_created}")
-    print(f"Initial drafts sent:    {draft_sent}")
-    print(f"Sent emails:            {sent_count}")
-    print("-" * 72)
-    print(f"Rows with replies:      {replied_count}")
-    print(f"Total reply messages:   {total_replies}")
-    print(f"No response yet:        {no_response_count}")
-    print("-" * 72)
-    print(f"Quotes / offers:        {quote_received}")
-    print(f"Declined / unavailable: {declined}")
-    print(f"Waitlist:               {waitlist}")
-    print(f"Needs clarification:    {needs_clarification}")
-    print("-" * 72)
-    print(f"Follow-up drafts ready: {followup_draft_created}")
-    print(f"Follow-ups sent:        {followup_sent}")
-    print(f"Follow-ups due now:     {len(followup_due_rows)}")
-    print("=" * 72)
-
-    def row_label(r: Dict[str, str]) -> str:
-        name = (r.get("name") or "").strip() or "(no name)"
-        email = (r.get(args_ns.email_column) or "").strip() or "(no email)"
-        return f"{name} | {email}"
-
-    if args_ns.show_due and followup_due_rows:
-        print("\nFOLLOW-UPS DUE")
-        print("-" * 72)
-        for r in followup_due_rows[:args_ns.max_rows]:
-            print(f"{r.get('follow_up_due_date', '')} | {row_label(r)}")
-
-    if args_ns.show_quotes:
-        quote_rows = [
-            r for r in rows
-            if (r.get("quote_status") or "").strip() in {"quote_received", "offer_received"}
-        ]
-        if quote_rows:
-            print("\nQUOTES RECEIVED")
-            print("-" * 72)
-            for r in quote_rows[:args_ns.max_rows]:
-                amount = (r.get("quote_amount") or "").strip()
-                currency = (r.get("quote_currency") or "").strip()
-                snippet = (r.get("last_reply_snippet") or "").strip()
-                extra = f" | {amount} {currency}".strip()
-                if extra == "|":
-                    extra = ""
-                print(f"{row_label(r)}{extra}")
-                if snippet:
-                    print(f"  {snippet[:160]}")
-
-    if args_ns.show_replies:
-        reply_rows = [
-            r for r in rows
-            if (r.get("response_status") or "").strip() == "reply_received"
-        ]
-        if reply_rows:
-            print("\nLATEST REPLIES")
-            print("-" * 72)
-            sorted_reply_rows = sorted(
-                reply_rows,
-                key=lambda r: (r.get("response_received_at") or ""),
-                reverse=True,
+        if automated or not client or not text.strip():
+            error = "Automated message" if automated else "Manual interpretation required"
+            result = offers.fallback(text)
+        else:
+            try:
+                result = call_with_backoff(
+                    lambda text=text: offers.interpret(client, args.model, tracker.config, text),
+                    limiter,
+                    verbose=args.verbose,
+                )
+            except Exception as exc:
+                error = f"Model error ({type(exc).__name__})"
+                result = offers.fallback(text)
+        if error and not automated and not args.manual:
+            errors.add(mid)
+        else:
+            errors.discard(mid)
+        seen.add(mid)
+        notes = " | ".join(x for x in [error, *issues] if x)
+        if notes:
+            print(f"{mid} • {notes}")
+        options = result["offers"]
+        if issues:
+            for option in options:
+                option.update(review_reason=notes, stay_total="")
+        record = dict(
+            result,
+            id=mid,
+            received=received,
+            sender=sender,
+            subject=subject,
+            matched_via=via,
+            interpretation_error=notes,
+        )
+        row.update(
+            synced_ids=" ".join(sorted(seen)),
+            failed_ids=" ".join(sorted(errors)),
+            reply_count=str(len(seen)),
+        )
+        if received_ms(meta) >= int(row.get("latest_received_ms") or 0):
+            retire_clarification(row, mid)
+            if row.get("last_reply_id") != mid and row.get("follow_up_status") == "draft_created":
+                row["follow_up_status"] = "cancelled"
+            top = options[0] if options else {}
+            row.update(
+                last_reply_id=mid,
+                latest_received_ms=str(received_ms(meta)),
+                last_reply_from=sender,
+                last_reply_from_email=normalize_email_address(sender),
+                last_reply_subject=subject,
+                last_reply_snippet=snippet[:250],
+                matched_via=via,
+                response_status="reply_received",
+                response_received_at=received,
+                outreach_status="replied",
+                quote_status=result["quote_status"],
+                quote_amount=top.get("stay_total", ""),
+                quote_currency=top.get("currency", ""),
+                response_summary=result["summary"],
+                interpretation_error=notes,
+                offers_json=json.dumps(options, ensure_ascii=False),
+                needs_review="yes"
+                if notes or result["needs_follow_up"] or any(x["review_reason"] for x in options)
+                else "no",
             )
-            for r in sorted_reply_rows[:args_ns.max_rows]:
-                received = (r.get("response_received_at") or "").strip()
-                from_val = (r.get("last_reply_from") or "").strip()
-                snippet = (r.get("last_reply_snippet") or "").strip()
-                print(f"{received} | {row_label(r)}")
-                if from_val:
-                    print(f"  From: {from_val}")
-                if snippet:
-                    print(f"  {snippet[:160]}")
+            for key in (
+                "breakfast_included",
+                "room_type",
+                "separate_bedroom",
+                "kitchenette",
+                "cancellation_policy",
+            ):
+                row[key] = top.get(key, "")
+        tracker.save(row, record)
+        print(f"Synced {mid}: {result['quote_status']} ({len(options)} options)")
+        changed = True
+    return changed
 
-    return 0
 
-import argparse
+def dashboard(rows, args):
+    sent = [r for r in rows if r.get("sent_status") == "sent"]
+    replies = [r for r in sent if r.get("response_status") == "reply_received"]
+    pending = [r for r in rows if r.get("draft_status") == "draft_created"]
+    overdue = [r for r in sent if ready(r, "follow_up", args.followup_after_days)]
+    quotes = [r for r in replies if r.get("quote_status") in {"quote_received", "offer_received"}]
+    print(
+        f"{len(rows)} properties · {len(pending)} drafts · {len(sent)} sent · "
+        f"{len(replies)} replied · {len(sent) - len(replies)} unanswered · {len(quotes)} offers · "
+        f"{len(overdue)} follow-ups due"
+    )
+    for title, enabled, group in [
+        ("Due", args.show_due, overdue),
+        ("Offers", args.show_quotes, quotes),
+        ("Replies", args.show_replies, replies),
+    ]:
+        if enabled:
+            print(title)
+            for row in group[: args.max_rows]:
+                print(
+                    row.get("canonical_name") or row.get("name"),
+                    row["email"],
+                    row.get("response_summary", ""),
+                    row.get("ambiguous_replies", ""),
+                )
+                if title == "Offers":
+                    for option in json.loads(row.get("offers_json") or "[]"):
+                        print(
+                            option["room_type"],
+                            option["stay_total"] or "Check total",
+                            option["currency"],
+                        )
+
+
+DRAFTS = {
+    "draft-initial": "initial",
+    "draft-followups": "follow_up",
+    "draft-clarifications": "clarification",
+}
+SENDS = {
+    "send-drafts": "initial",
+    "send-followups": "follow_up",
+    "send-clarifications": "clarification",
+}
+
+
+def configure(tracker, args):
+    given = {k: getattr(args, k) for k in SETTINGS if getattr(args, k) is not None}
+    if tracker.config and any(str(tracker.config[k]) != v for k, v in given.items()):
+        raise ValueError("Trip settings have changed. Start a new tracker or trip.")
+    if not tracker.config:
+        tracker.config = settings(given)
+
+
+def execute(tracker, args):
+    rows = tracker.working
+    command = args.command
+    if command == "dashboard":
+        dashboard(rows, args)
+        return 0
+    if command == "export":
+        if args.output.resolve() == tracker.path or args.output.exists():
+            raise ValueError("Choose a new export filename")
+        write_csv(args.output, rows)
+        return 0
+    if command in DRAFTS or command == "sync-replies" or (command in SENDS and tracker.config):
+        configure(tracker, args)
+    if (
+        command in SENDS
+        and tracker.config
+        and tracker.config["checkin"] < now_utc().date().isoformat()
+    ):
+        raise ValueError("Refusing to send for a past stay")
+    template = (
+        args.template_file.read_text(encoding="utf-8")
+        if getattr(args, "template_file", None)
+        else None
+    )
+    service = None
+    client = None
+    limiter = None
+    if command == "sync-replies" and not args.manual:
+        key = os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise ValueError("Missing GEMINI_API_KEY. Use --manual for an explicit no-model sync.")
+        client = genai.Client(api_key=key)
+        limiter = RateLimiter(args.rpm)
+    reserved = {r["email"] for r in rows if has_initial(r)}
+    sent = {
+        r["email"]
+        for r in rows
+        if r.get("sent_status") == "sent" or r.get("draft_status") == "sending" or r.get("sent_at")
+    }
+    processed = failures = 0
+    for row in rows:
+        kind = DRAFTS.get(command) or SENDS.get(command)
+        if command in DRAFTS:
+            if kind == "clarification":
+                # Also handle prior versions' cancelled drafts and later recoveries.
+                retire_clarification(row, row.get("last_reply_id"))
+            if not ready(row, kind, args.followup_after_days):
+                continue
+            if kind == "initial":
+                if row["email"] in reserved:
+                    continue
+                reserved.add(row["email"])
+        elif command in SENDS:
+            if not row.get(field(kind, "draft_id")) or row.get(status_key(kind)) != "draft_created":
+                continue
+            if not eligible(row):
+                continue
+            if kind == "initial":
+                if row["email"] in sent:
+                    continue
+                sent.add(row["email"])
+            elif row.get("sent_status") != "sent":
+                continue
+        elif command == "sync-replies" and row.get("sent_status") != "sent":
+            continue
+        if not args.dry_run and service is None:
+            service = get_gmail_service(args.credentials, args.token, not args.non_interactive)
+        try:
+            if command in DRAFTS:
+                draft(service, tracker, row, kind, template, args.dry_run)
+            elif command in SENDS:
+                send(service, tracker, row, kind, args.dry_run)
+            elif command == "sync-replies":
+                if not sync(service, tracker, row, args, client, limiter):
+                    continue
+            elif command == "recover-sent":
+                if not recover(service, tracker, row):
+                    continue
+            processed += 1
+        except (OSError, sqlite3.Error):
+            raise
+        except Exception as exc:
+            failures += 1
+            msg = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            print(f"{row['email']} • {command} needs attention: {msg}", file=sys.stderr)
+        if args.limit and processed + failures >= args.limit:
+            break
+    print(f"{command}: {processed} processed, {failures} errors")
+    if command == "sync-replies" and args.message_id and not processed:
+        print("No matching reply processed", file=sys.stderr)
+        failures += 1
+    if command == "sync-replies" and any(r.get("failed_ids") for r in rows) and not args.manual:
+        print("Unresolved interpretation errors. A later sync will retry.", file=sys.stderr)
+        failures += 1
+    return int(bool(failures))
+
+
+def positive(s):
+    if int(s) <= 0:
+        raise argparse.ArgumentTypeError("Must be positive")
+    return int(s)
+
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="Hotel outreach pipeline")
+    parser = argparse.ArgumentParser(
+        description="Hotel outreach. Drafts and sending are separate actions."
+    )
     sub = parser.add_subparsers(dest="command", required=True)
-
+    init = sub.add_parser("init-trip")
+    init.add_argument("--db", type=Path, required=True)
+    init.add_argument("--trip", required=True)
+    init.add_argument("--input", type=Path, action="append", required=True)
+    init.add_argument("--config", type=Path, required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--tracker", required=True)
-    common.add_argument("--credentials", default="credentials.json")
-    common.add_argument("--token", default="token.json")
+    source = common.add_mutually_exclusive_group(required=True)
+    source.add_argument("--tracker", type=Path)
+    source.add_argument("--db", type=Path)
+    common.add_argument("--trip")
+    common.add_argument("--email-column", default="email")
+    common.add_argument("--credentials", type=Path, default=Path("credentials.json"))
+    common.add_argument("--token", type=Path, default=Path("token.json"))
     common.add_argument("--verbose", action="store_true")
-    common.add_argument("--limit", type=int, default=None)
-
-    # draft-initial
-    p = sub.add_parser("draft-initial", parents=[common])
-    p.add_argument("--town", required=True)
-    p.add_argument("--checkin", required=True)
-    p.add_argument("--checkout", required=True)
-    p.add_argument("--guests", required=True)
-    p.add_argument("--children", required=True)
-    p.add_argument("--sender-name", required=True)
-    p.add_argument("--from-email", default=None)
-    p.add_argument("--template-file", default=None)
-    p.add_argument("--only-missing", action="store_true")
-    p.add_argument("--dry-run", action="store_true")
-
-    # send-drafts
-    p = sub.add_parser("send-drafts", parents=[common])
-    p.add_argument("--dry-run", action="store_true")
-
-    # recover-sent
+    common.add_argument("--non-interactive", action="store_true")
+    common.add_argument("--limit", type=positive)
+    common.add_argument("--followup-after-days", type=positive, default=4)
+    for k in SETTINGS:
+        common.add_argument("--" + k.replace("_", "-"))
+    parser.set_defaults(dry_run=False)
+    for name in (*DRAFTS, *SENDS):
+        p = sub.add_parser(name, parents=[common])
+        p.add_argument("--dry-run", action="store_true")
+        if name in DRAFTS:
+            p.add_argument("--template-file", type=Path)
+            p.add_argument(
+                "--only-missing", action="store_true", help="Compatibility flag. Always enabled."
+            )
     sub.add_parser("recover-sent", parents=[common])
-
-    # sync-replies
     p = sub.add_parser("sync-replies", parents=[common])
-    p.add_argument("--model", default="gemini-3.1-flash-lite-preview")
-    p.add_argument("--rpm", type=int, default=10)
-
-    # draft-followups
-    p = sub.add_parser("draft-followups", parents=[common])
-    p.add_argument("--town", required=True)
-    p.add_argument("--checkin", required=True)
-    p.add_argument("--checkout", required=True)
-    p.add_argument("--guests", required=True)
-    p.add_argument("--children", required=True)
-    p.add_argument("--sender-name", required=True)
-    p.add_argument("--from-email", default=None)
-    p.add_argument("--template-file", default=None)
-    p.add_argument("--followup-after-days", type=int, default=4)
-    p.add_argument("--dry-run", action="store_true")
-
-    # send-followups
-    p = sub.add_parser("send-followups", parents=[common])
-    p.add_argument("--dry-run", action="store_true")
-
-    # dashboard
+    p.add_argument(
+        "--model", default=os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")
+    )
+    p.add_argument("--rpm", type=positive, default=10)
+    p.add_argument("--manual", action="store_true", help="Do not submit content to Gemini")
+    p.add_argument("--pdf", action="store_true", help="Include text from PDF attachments")
+    p.add_argument("--message-id", help="Reprocess this matched Gmail message")
+    p.add_argument("--quote-url", help="Explicit HTTPS quotation for --message-id")
+    choices = p.add_mutually_exclusive_group()
+    choices.add_argument("--accept-reply-id", help="Confirm this new thread belongs to this trip")
+    choices.add_argument("--ignore-reply-id", help="Dismiss this new thread")
     p = sub.add_parser("dashboard", parents=[common])
     p.add_argument("--show-due", action="store_true")
     p.add_argument("--show-quotes", action="store_true")
     p.add_argument("--show-replies", action="store_true")
-    p.add_argument("--max-rows", type=int, default=10)
-
+    p.add_argument("--max-rows", type=positive, default=10)
+    p = sub.add_parser("export", parents=[common])
+    p.add_argument("--output", type=Path, required=True)
     return parser
 
-def main() -> int:
+
+def main(argv=None):
+    load_dotenv()
     parser = build_parser()
-    args = parser.parse_args()
-
-    if args.command == "draft-initial":
-        return draft_initial(args)
-
-    elif args.command == "send-drafts":
-        return send_initial_drafts(args)
-
-    elif args.command == "sync-replies":
-        return sync_replies(args)
-
-    elif args.command == "dashboard":
-        return dashboard(args)
-
-    parser.error("Unknown command")
-    return 1
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "init-trip":
+            rows = [r for path in args.input for r in read_csv(path)]
+            if any(has_initial(r) for r in rows):
+                raise ValueError(
+                    "Keep live trackers in CSV mode. Import only fresh property lists."
+                )
+            config = json.loads(args.config.read_text(encoding="utf-8"))
+            register(args.db, args.trip, config, rows)
+            print(f"Imported {len(rows)} listings into {args.trip}")
+            return 0
+        if getattr(args, "quote_url", None) and not args.message_id:
+            parser.error("--quote-url requires --message-id")
+        readonly = args.dry_run or args.command in {"dashboard", "export"}
+        with open_tracker(args, readonly) as tracker:
+            return execute(tracker, args)
+    except (Timeout, OSError, ValueError, sqlite3.Error) as exc:
+        print(f"Cannot run {args.command}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
